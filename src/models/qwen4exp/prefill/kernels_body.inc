@@ -122,6 +122,7 @@ __global__ void gr_mix_r_kernel(const RT* __restrict__ R, const float* __restric
 // The up product and gr_mix_r in one pass (gr_up_mix): a block takes UM_BM tokens and UM_BD columns d of all HC
 // streams (rows c * N + d of w_up), so the FP32 gate rows stay in registers.  Every gate value is one m16n8k16 chain
 // over k in order from zero, the chain cuBLAS runs for this product, and the mix is gr_mix_r_kernel's arithmetic.
+#if BASALT_CUDA_CC >= 80
 constexpr int UM_BM = 128, UM_BD = 32, UM_BN = HC * UM_BD, UM_BK = 32, UM_ST = 3, UM_KT = LR / UM_BK;
 constexpr int UM_SMEM = UM_ST * (UM_BM + UM_BN) * UM_BK * 2;
 static_assert(LR % UM_BK == 0 && N % UM_BD == 0 && UM_KT >= UM_ST - 1, "gr_up_mix tiles");
@@ -398,6 +399,7 @@ __global__ void __launch_bounds__(256, 2) gr_up_mix_q_kernel(const int8_t* __res
             }
         }
 }
+#endif
 // gr_silu then i8::quantize of its BF16 rows (i8_rows.cuh: the same codes and scale): a warp per token
 // F8: E4M3 codes of the FP32 values with the scale amax / 448 (fp8_a8_quantize's), in place of the int8 image of the
 // BF16 rows
@@ -430,6 +432,53 @@ __global__ void gr_silu_q_kernel(const float* __restrict__ lo, int8_t* __restric
         if (lane == 0) ls[t] = basalt::prefill::i8::row_scale(amax);
     }
 }
+#if BASALT_CUDA_CC < 80
+// Pascal's fallback consumes the same packed activation/weight codes and row scales as the tensor-core path.
+__device__ __forceinline__ float f8_to_float(uint8_t x) {
+    const uint32_t sign = (uint32_t) (x & 0x80u) << 24;
+    const uint32_t exp = (x >> 3) & 0x0fu;
+    const uint32_t mant = x & 0x07u;
+    if (exp == 0) return (sign ? -1.0f : 1.0f) * ((float) mant * 0.001953125f);
+    if (exp == 0x0fu && mant == 0x07u) return __uint_as_float(0x7fffffffu);
+    return __uint_as_float(sign | ((exp + 120u) << 23) | (mant << 20));
+}
+
+template <bool F8>
+__global__ void gr_up_mix_q_simt_kernel(const int8_t* __restrict__ lq, const float* __restrict__ ls,
+                                        const int8_t* __restrict__ wq, const void* __restrict__ ws_,
+                                        const uint16_t* __restrict__ R, const float* __restrict__ rs,
+                                        const float* __restrict__ w, float* __restrict__ mixed,
+                                        uint16_t* __restrict__ mixed16, uint16_t* __restrict__ mixed_h, int64_t T) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= T * N) return;
+    const int64_t t = i / N;
+    const int d = (int) (i % N);
+    float out = 0.0f;
+#pragma unroll
+    for (int c = 0; c < HC; ++c) {
+        const int64_t row = (int64_t) c * N + d;
+        float gate;
+        if constexpr (F8) {
+            const uint8_t* a = reinterpret_cast<const uint8_t*>(lq + t * LR);
+            const uint8_t* b = reinterpret_cast<const uint8_t*>(wq + row * LR);
+            float dot = 0.0f;
+            for (int k = 0; k < LR; ++k) dot = fmaf(f8_to_float(a[k]), f8_to_float(b[k]), dot);
+            gate = (dot * ls[t]) * bfv(((const uint16_t*) ws_)[row]);
+        } else {
+            int32_t dot = 0;
+            for (int k = 0; k < LR; ++k) dot += (int32_t) lq[t * LR + k] * (int32_t) wq[row * LR + k];
+            gate = ((float) dot * ls[t]) * ((const float*) ws_)[row];
+        }
+        const int64_t j = t * D + row;
+        const float x = bfv(R[j]) * rs[t * HC + c] * w[row];
+        out = fmaf(x, sigm(gate), out);
+    }
+    out *= 0.25f;
+    if (mixed) mixed[i] = out;
+    if (mixed16) mixed16[i] = bf(out);
+    if (mixed_h) mixed_h[i] = hf(out);
+}
+#endif
 // The hc read of one half for a token, all HC streams at once (a 256-thread group per stream, 8 adjacent values per
 // access): with WRITE, first the previous half's write R[t, c, :] = bf16(R + bo[t, :] 2 sigmoid(inj[t, c] / hc)),
 // stored back; then the row scales rs = 1 / rms of the BF16 rows, the normed rows z = x rs w (FP32), this half's
@@ -1036,11 +1085,15 @@ bool gr_up_mix_t(const uint16_t* lo16, const uint16_t* w_up, const RT* R, const 
         !al(mixed16, 4) || !al(mixed_h, 4) || !al(mixed16_lo, 4))
         return false;
     if (T <= 0) return true;
+#if BASALT_CUDA_CC >= 80
     const dim3 grid(N / UM_BD, (unsigned) ((T + UM_BM - 1) / UM_BM));
     gr_up_mix_kernel<RT><<<grid, 256, UM_SMEM, (cudaStream_t) stream>>>(lo16, w_up, R, rs, w_norm, mixed, mixed16, mixed_h,
                                                                         mixed16_lo, T);
     check("gr_up_mix");
     return true;
+#else
+    return false;
+#endif
 }
 bool gr_up_mix(const uint16_t* lo16, const uint16_t* w_up, const float* R, const float* rs, const float* w_norm,
                float* mixed, uint16_t* mixed16, int64_t T, void* stream, uint16_t* mixed_h, uint16_t* mixed16_lo) {
@@ -1057,9 +1110,14 @@ void gr_up_mix_q_t(const float* lo, int8_t* lq, float* ls, const int8_t* wq, con
     if (T <= 0) return;
     gr_silu_q_kernel<F8><<<(unsigned) ((T + 7) / 8), 256, 0, (cudaStream_t) stream>>>(lo, lq, ls, T);
     check("gr_silu_q");
+#if BASALT_CUDA_CC >= 80
     const dim3 grid(N / UM_BD, (unsigned) ((T + UM_BM - 1) / UM_BM));
     gr_up_mix_q_kernel<F8><<<grid, 256, UM_SMEM, (cudaStream_t) stream>>>(lq, ls, wq, ws, R, rs, w_norm, mixed, mixed16,
                                                                           mixed_h, T);
+#else
+    gr_up_mix_q_simt_kernel<F8><<<blocks_for(T * N), 256, 0, (cudaStream_t) stream>>>(
+        lq, ls, wq, ws, R, rs, w_norm, mixed, mixed16, mixed_h, T);
+#endif
     check("gr_up_mix_q");
 }
 void gr_up_mix_q(const float* lo, int8_t* lq, float* ls, const int8_t* wq, const float* ws, const uint16_t* R, const float* rs,

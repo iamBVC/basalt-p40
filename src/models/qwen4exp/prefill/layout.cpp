@@ -178,10 +178,15 @@ const MmqPlan& mmq_plan() {
             // rows), else the FP16 path
             if (lay.native && gt == 46 && ut == 46 && dt == 46 && lay.fmt[(size_t) l].n_embd == N &&
                 lay.fmt[(size_t) l].n_ff == FF) {
+#if BASALT_CUDA_CC >= 100
                 if (p.mx8.empty()) p.mx8.assign(p.layer.size(), 0);
                 p.mx8[(size_t) l] = 1;
                 p.mx8_any = true;
                 continue;
+#else
+                basalt::log::error("basalt", "prefill: MXFP8 experts require sm_100 or newer");
+                std::exit(1);
+#endif
             }
             if (!on) {   // no MMQ build: the FP16 path
                 p.fallback = true;
@@ -239,6 +244,9 @@ size_t fp4_h_bytes(size_t rows) {
 }
 // Every layer's experts are NVFP4 on the FP4 path, so a chunk of FP4_MIN_TOKENS or more never runs MMQ.
 bool fp4_every_layer() {
+#if BASALT_CUDA_CC < 100
+    return false;
+#else
     static const bool all = [] {
         const auto& lay = basalt::kernels::cpu::expert_layout();
         const MmqPlan& mp = mmq_plan();
@@ -250,12 +258,19 @@ bool fp4_every_layer() {
         return true;
     }();
     return all;
+#endif
 }
 // GPU-grouped host-sync-free flat NVFP4 layout: holds BF16 H and FP4 H planes for all T * K rows (eliminating per-layer
 // cudaStreamSynchronize and CPU scatter while still shrinking total MoE scratch by removing unused GU & tiled Xq).
 bool fp4_fused_layout(size_t T, bool src) {
+#if BASALT_CUDA_CC < 100
+    (void) T;
+    (void) src;
+    return false;
+#else
     return src && fused::built() && !fused_ring() && fp4_every_layer() && ring_slots(T) > STAGE &&
            (int64_t) T >= std::max<int64_t>(stream_all_min(), FP4_MIN_TOKENS);
+#endif
 }
 // Rows of GU and H a group's products hold at once.  The FP4 path indexes them by the group's own rows and splits a
 // group above this cap (an expert has at most T rows); a chunk below FP4_MIN_TOKENS runs MMQ, which indexes them by

@@ -4,6 +4,7 @@
 // (src/ops/offloaded_sparse_moe/cuda/wide_expert.cuh, src/ops/common/mma.cuh).
 // Adapted from Infernix (Ian Ranson and contributors), Apache-2.0: see THIRD_PARTY_LICENSES.
 #include "basalt/prefill/moe_fp4.hpp"
+#include "basalt/core/cuda_cc.hpp"
 
 #include <cuda.h>
 #include <cuda_bf16.h>
@@ -18,6 +19,7 @@
 #include <cstdlib>
 #include "basalt/log.hpp"
 
+#if BASALT_CUDA_CC >= 100
 namespace basalt::prefill::fp4 {
 namespace {
 
@@ -1238,8 +1240,8 @@ __device__ __forceinline__ void tma_load_2d(void* dst, const CUtensorMap* map, i
 __device__ __forceinline__ void fence_reads() { asm volatile("fence.proxy.async.shared::cta;" ::: "memory"); }
 
 template <bool GATE>
-__global__ __launch_bounds__(Shape<GATE>::threads, 1) void kernel(const __grid_constant__ Maps maps,
-                                                                  const __grid_constant__ Args a) {
+__global__ __launch_bounds__(Shape<GATE>::threads, 1) void kernel(const BASALT_GRID_CONSTANT Maps maps,
+                                                                  const BASALT_GRID_CONSTANT Args a) {
     using S = Shape<GATE>;
     const int row_tiles = a.rows / S::features;
     const int32_t* const bo = GATE ? a.blk_gate : a.blk_off;
@@ -1811,3 +1813,42 @@ void warm() {
     (void) cudaGetLastError();
 }
 }  // namespace basalt::prefill::fp4
+#else
+namespace basalt::prefill::fp4 {
+namespace {
+[[noreturn]] void unsupported() {
+    basalt::log::error("basalt", "prefill NVFP4 tensor-core kernels require sm_100 or newer");
+    std::exit(1);
+}
+}
+bool tma_fits(int, int) { return false; }
+size_t a4_bytes(int64_t rows, int64_t cols, int experts) {
+    const size_t tiles = ((size_t) rows + kTileTokens - 1) / kTileTokens + (size_t) experts;
+    return tiles * (((size_t) cols + 127) / 128) * 4608;
+}
+size_t scale_count(int64_t rows, int experts) {
+    return (((size_t) rows + kTileTokens - 1) / kTileTokens + (size_t) experts) * kTileTokens;
+}
+void plan(const int32_t*, int n, int32_t*, void*) { if (n > 0) unsupported(); }
+void rebase(const int32_t*, int n, int32_t*, void*) { if (n > 0) unsupported(); }
+void quantize(const float*, const int32_t*, const int32_t*, const int32_t*, int n, void*, float*, int64_t, int64_t,
+              int64_t rows, void*, bool) { if (n > 0 && rows > 0) unsupported(); }
+void quantize_f16(const uint16_t*, const int32_t*, const int32_t*, int n, void*, float*, int64_t, int64_t,
+                  int64_t rows, void*) { if (n > 0 && rows > 0) unsupported(); }
+void plan_blocks(const int32_t*, int n, int32_t*, int32_t*, void*, int32_t*) { if (n > 0) unsupported(); }
+size_t token_bytes(int64_t tokens, int64_t cols) { return (size_t) tokens * (size_t) (cols / 2 + cols / 16); }
+void quantize_tokens(const float*, int64_t tokens, int64_t, int64_t, void*, float*, void*, bool) {
+    if (tokens > 0) unsupported();
+}
+void quantize_tokens_f16(const uint16_t*, int64_t tokens, int64_t, int64_t, void*, float*, void*) {
+    if (tokens > 0) unsupported();
+}
+void gather_tails(const Product& p, size_t, float*, void*) { if (p.n > 0) unsupported(); }
+void run(const Product& p, void*) { if (p.n > 0 && p.blocks > 0) unsupported(); }
+int run_length(const Group& g, int, int64_t) { if (g.n > 0) unsupported(); return 0; }
+void run_experts(const Group& g, int n, int, void*) { if (n > 0 && g.n > 0) unsupported(); }
+int run_group(const Group& g, int64_t, void*) { if (g.n > 0) unsupported(); return 0; }
+void run_batch(const Batch& b, void*) { if (b.n > 0) unsupported(); }
+void warm() {}
+}  // namespace basalt::prefill::fp4
+#endif

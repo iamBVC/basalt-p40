@@ -6,6 +6,7 @@
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
 #include "basalt/core/diag.hpp"
 #include "basalt/log.hpp"
+#include <cuda/atomic>
 
 namespace basalt::kernels {
 namespace {
@@ -195,7 +196,7 @@ __device__ void dm_poll_tiers(const DmPlan* plan, const volatile uint32_t* peer_
     while (!pd || !cd) {
         if (!pd && *peer_done >= ring) { pd = true; S[2] = dm_clock(); }
         if (!cd && *host_flag >= ring) { cd = true; S[4] = dm_clock(); }
-        if (!pd || !cd) __nanosleep(32);
+        if (!pd || !cd) spin_pause(32);
     }
     __threadfence_system();
     S[3] = dm_clock();
@@ -293,9 +294,13 @@ __device__ void dm_glue_ring(const DmRouteArgs& a, const void* xq, int tid) {
 }
 
 __device__ __forceinline__ unsigned dm_ld_acquire(const unsigned* p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
     unsigned v;
     asm volatile("ld.acquire.gpu.global.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
     return v;
+#else
+    return cuda::atomic_ref<unsigned, cuda::thread_scope_device>(*const_cast<unsigned*>(p)).load(cuda::memory_order_acquire);
+#endif
 }
 
 // the layer's landed word, read at the kernel's start (`have`) and spun on only while it is short of `need`
@@ -309,7 +314,7 @@ __device__ __forceinline__ void dm_landed_wait(const DmGlueArgs& a, unsigned nee
     if (a.landed == nullptr || have >= need) return;
     for (unsigned i = 1; dm_ld_acquire(a.landed) < need; ++i) {
         if ((i & 1023u) == 0u && a.landed_stop != nullptr && *(const volatile unsigned*) a.landed_stop == 0xffffffffu) break;
-        __nanosleep(128);
+        spin_pause(128);
     }
 }
 
@@ -329,17 +334,17 @@ __device__ void dm_glue_ring_pub(const DmRouteArgs& a, const void* xq, int tid, 
     }
     if (tid < 3 + kDmMaxX) r_cnt[tid] = 0;
     if (tid == 0)
-        while (dm_ld_acquire(a.pub_ctr + 2) == 0u) __nanosleep(32);
+        while (dm_ld_acquire(a.pub_ctr + 2) == 0u) spin_pause(32);
     __syncthreads();
     const int n4 = a.n_tok * (a.n_embd / 4);   // the FFN input rows the CPU pool reads, 16 bytes at a time
     for (int i = tid; i < n4; i += blockDim.x) ((float4*) a.x_m)[i] = __ldcg((const float4*) a.x + i);
     if (tid == 0)
-        while (dm_ld_acquire(a.pub_ctr) < a.pub_target) __nanosleep(32);
+        while (dm_ld_acquire(a.pub_ctr) < a.pub_target) spin_pause(32);
     __syncthreads();
     const int n16 = a.n_tok * (a.n_embd / 32) * 36 / 16;   // the q8_1 rows, 16 bytes at a time
     for (int i = tid; i < n16; i += blockDim.x) ((uint4*) a.xq_m)[i] = __ldcg((const uint4*) xq + i);
     if (tid == 0) {
-        while (dm_ld_acquire(a.pub_ctr + 1) == 0u) __nanosleep(32);
+        while (dm_ld_acquire(a.pub_ctr + 1) == 0u) spin_pause(32);
         if (reset) {
             a.pub_ctr[0] = 0u;
             a.pub_ctr[1] = 0u;
@@ -638,8 +643,8 @@ __global__ void __launch_bounds__(256, 4) dm_glue_gu1_kernel(DmGlueArgs a, Nativ
     const int tok = tid / a.k, warp = tid >> 5, lane = tid & 31;
     if (counted) {   // xq and the ids are out once both counts are in
         if (tid == 0) {
-            while (dm_ld_acquire(a.ring.pub_ctr) < a.ring.pub_target) __nanosleep(32);
-            while (dm_ld_acquire(a.ring.pub_ctr + 1) == 0u) __nanosleep(32);
+            while (dm_ld_acquire(a.ring.pub_ctr) < a.ring.pub_target) spin_pause(32);
+            while (dm_ld_acquire(a.ring.pub_ctr + 1) == 0u) spin_pause(32);
             dm_landed_wait(a, lw_need, lw_have);   // before the plan: no launch after this one reads a blob early
         }
         __syncthreads();
@@ -970,7 +975,7 @@ __device__ __forceinline__ bool dm_wait_ge(const DmWatch& w, const DmShared* sm,
     unsigned int v, spins = 0;
     unsigned long long t0 = 0;
     while ((v = *(const volatile unsigned int*) word) < want) {
-        __nanosleep(20);
+        spin_pause(20);
         if ((++spins & 255u) != 0u) continue;
         if (*(volatile unsigned int*) w.abort != 0u) return false;
         if (blockIdx.x == 0 && *w.seq_m == 0xffffffffu) { dm_abort(w, sm, 3u, phase, g, v, want); return false; }
@@ -1056,7 +1061,7 @@ __device__ __forceinline__ void dm_experts_down(DmShared& sm, const NativeExpert
         if (g != g_staged) {
             if (tid == 0) {
                 if (watch == nullptr) {
-                    while (*(volatile unsigned int*) (done + g) < (unsigned int) nrb) __nanosleep(20);
+                    while (*(volatile unsigned int*) (done + g) < (unsigned int) nrb) spin_pause(20);
                     __threadfence();
                 } else if (!dm_wait_ge(*watch, &sm, done + g, (unsigned int) nrb, 1u, g, true)) {
                     sm.stop = 1;   // the window is aborted: its rows are not needed
@@ -1181,7 +1186,7 @@ __device__ __forceinline__ bool dm_grid_sync(const DmWatch& w, unsigned int* bar
         bool ok = true;
         unsigned int v, spins = 0;
         while (true) {
-            asm volatile("ld.acquire.gpu.u32 %0, [%1];" : "=r"(v) : "l"(bar) : "memory");
+            v = dm_ld_acquire(bar);
             if (v >= target) break;
             spin_pause();
             if ((++spins & 255u) != 0u) continue;
@@ -1224,7 +1229,7 @@ __device__ __noinline__ void dm_warm(DmPeerArgs a, DmShared& sm, const block_q8_
     const bool on = n_tok > 0 && ne <= kDmPredExperts && a.k <= 32 && n_tok * a.k <= kDmCap;
     if (tid == 0) {
         if (on && ring_arrivals != 0u)   // the router pass waits until every block has left the ring
-            while (dm_ld(a.arrive) < ring_arrivals && dm_ld(go) < next && dm_ld(a.arrive + 2) == 0u) __nanosleep(100);
+            while (dm_ld(a.arrive) < ring_arrivals && dm_ld(go) < next && dm_ld(a.arrive + 2) == 0u) spin_pause(100);
         s_go = dm_ld(go) >= next;
     }
     __syncthreads();
@@ -1340,7 +1345,7 @@ __device__ __noinline__ void dm_warm(DmPeerArgs a, DmShared& sm, const block_q8_
     if (tid == 0) {
         unsigned int spins = 0;
         while (dm_ld(a.arrive + kDmWarmRing) < next && dm_ld(go) < next) {
-            __nanosleep(64);
+            spin_pause(64);
             if ((++spins & 63u) == 0u && dm_ld(a.arrive + 2) != 0u) break;
         }
         __threadfence();
@@ -1542,7 +1547,7 @@ __device__ int dm_experts_tma(DmTmaShared& sm, int ng, const block_q8_1* __restr
             const int e0 = sm.start[g], e1 = sm.start[g + 1];
             if (g != g_staged) {
                 if (tid == 0) {
-                    while (*(volatile unsigned int*) (done + g) < (unsigned int) nga) __nanosleep(20);
+                    while (*(volatile unsigned int*) (done + g) < (unsigned int) nga) spin_pause(20);
                     __threadfence();
                 }
                 __syncthreads();

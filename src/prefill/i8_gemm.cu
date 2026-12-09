@@ -4,6 +4,7 @@
 // activations and the weights through an mbarrier ring, the consumer warps ping-pong their ldmatrix fragments over the
 // k32 steps of a stage and accumulate the whole K in registers; the token and row scales are applied once at the end.
 // Here on the int8 mma (m16n8k32 s8, int32 accumulators: exact over any K the models have).
+#include "basalt/core/cuda_cc.hpp"
 #include "basalt/prefill/i8_gemm.hpp"
 #include "basalt/prefill/i8_rows.cuh"
 
@@ -66,6 +67,7 @@ struct Args {
 };
 // the stored value of a sum: (float) sum * s_token * s_row, then added to the output (Add)
 __device__ __forceinline__ float i8_value(int acc, float sa, float sw) { return __fmul_rn(__fmul_rn((float) acc, sa), sw); }
+#if BASALT_CUDA_CC >= 90
 // two neighbouring outputs (r even) of token tk as the epilogue stores them
 __device__ __forceinline__ void i8_store2(void* dst, int64_t ld, int tk, int r, float2 v, int epi) {
     if (epi == (int) Epilogue::StoreBF16) {
@@ -407,12 +409,21 @@ __global__ void __launch_bounds__(256) finish_kernel(const int* __restrict__ par
     i8_store2(dst, ld, tk, r, make_float2(i8_value(s.x, sa, swv.x), i8_value(s.y, sa, swv.y)), epi);
 }
 
+#endif
+
 // The few-token form (decode and verify windows): one warp per weight row, the row read once for every token, the
 // exact int32 dot product and then the GEMM's own epilogue arithmetic, so the bits are the GEMM's.
 constexpr int GV_WARPS = 8;
 template <int T>
-__global__ void __launch_bounds__(GV_WARPS * 32) gemv_kernel(const __grid_constant__ Args p, const void* __restrict__ act,
-                                                             int64_t K) {
+__global__ void __launch_bounds__(GV_WARPS * 32) gemv_kernel(
+#if BASALT_CUDA_CC >= 70
+    const __grid_constant__ Args p,
+#else
+    const Args p,
+#endif
+    const void* __restrict__ act, int64_t K, int start_tile) {
+    const int first = (start_tile + (int) blockIdx.y) * T;
+    const int live = min(T, p.ntok - first);
     const int lane = threadIdx.x & 31;
     int64_t row = (int64_t) blockIdx.x * GV_WARPS + (threadIdx.x >> 5);
     int si = 0;
@@ -421,7 +432,7 @@ __global__ void __launch_bounds__(GV_WARPS * 32) gemv_kernel(const __grid_consta
     if (row >= sg.rows) return;
     const int64_t wrow = sg.ids != nullptr ? (int64_t) max(__ldg(sg.ids + row), 0) : row;
     const int8_t* wr = reinterpret_cast<const int8_t*>(p.tm[1 + si].w[0]) + wrow * K;
-    const int8_t* a = static_cast<const int8_t*>(act);
+    const int8_t* a = static_cast<const int8_t*>(act) + (int64_t) first * K;
     int sum[T];
 #pragma unroll
     for (int t = 0; t < T; ++t) sum[t] = 0;
@@ -429,7 +440,7 @@ __global__ void __launch_bounds__(GV_WARPS * 32) gemv_kernel(const __grid_consta
         const int4 wv = __ldg(reinterpret_cast<const int4*>(wr + off));
 #pragma unroll
         for (int t = 0; t < T; ++t)
-            if (t < p.ntok) {
+            if (t < live) {
                 const int4 av = __ldg(reinterpret_cast<const int4*>(a + (int64_t) t * K + off));
                 sum[t] = __dp4a(wv.x, av.x, sum[t]);
                 sum[t] = __dp4a(wv.y, av.y, sum[t]);
@@ -441,15 +452,16 @@ __global__ void __launch_bounds__(GV_WARPS * 32) gemv_kernel(const __grid_consta
     for (int t = 0; t < T; ++t)
 #pragma unroll
         for (int o = 16; o > 0; o >>= 1) sum[t] += __shfl_xor_sync(0xffffffffu, sum[t], o);
-    if (lane < T && lane < p.ntok) {
+    if (lane < live) {
         int s = sum[0];
 #pragma unroll
         for (int t = 1; t < T; ++t) if (lane == t) s = sum[t];
-        const float v = i8_value(s, p.a_scale[lane], sg.scale[wrow]);
+        const int token = first + lane;
+        const float v = i8_value(s, p.a_scale[token], sg.scale[wrow]);
         if (p.epi == (int) Epilogue::StoreBF16) {
-            static_cast<__nv_bfloat16*>(sg.dst)[(int64_t) lane * sg.ld + row] = __float2bfloat16_rn(v);
+            static_cast<__nv_bfloat16*>(sg.dst)[(int64_t) token * sg.ld + row] = __float2bfloat16_rn(v);
         } else {
-            float* o = static_cast<float*>(sg.dst) + (int64_t) lane * sg.ld + row;
+            float* o = static_cast<float*>(sg.dst) + (int64_t) token * sg.ld + row;
             *o = p.epi == (int) Epilogue::Add ? __fadd_rn(*o, v) : v;
         }
     }
@@ -492,6 +504,7 @@ __global__ void __launch_bounds__(QT) quantize_kernel(const T* __restrict__ x, i
 
 size_t scale_off(int64_t rows, int64_t cols) { return ((size_t) rows * (size_t) cols + 15) & ~(size_t) 15; }
 
+#if BASALT_CUDA_CC >= 90
 using EncodeFn = CUresult (*)(CUtensorMap*, CUtensorMapDataType, cuuint32_t, void*, const cuuint64_t*, const cuuint64_t*,
                               const cuuint32_t*, const cuuint32_t*, CUtensorMapInterleave, CUtensorMapSwizzle,
                               CUtensorMapL2promotion, CUtensorMapFloatOOBfill);
@@ -534,6 +547,7 @@ int sm_count() {
     }
     return v;
 }
+#endif
 
 void check(const Segment* seg, int nseg, int64_t w_cols, int64_t tokens, int64_t& rows) {
     if (nseg > kMaxSegments || w_cols % BK != 0) {
@@ -553,6 +567,7 @@ void check(const Segment* seg, int nseg, int64_t w_cols, int64_t tokens, int64_t
     }
 }
 
+#if BASALT_CUDA_CC >= 90
 // The raster's group (token tiles): BASALT_I8_RASTER (0: tokens fastest, else that many token tiles a group), else by
 // the card's L2: tokens fastest below 64 MB (the weights would not stay in L2 across a group), 4 token tiles above.
 int raster_group(int tok_tiles) {
@@ -655,6 +670,9 @@ void launch(const Segment* seg, int nseg, int64_t w_cols, const void* act, int64
     }
 }
 
+#endif
+
+void launch_gemv(const Segment* seg, int nseg, int64_t w_cols, const void* act, int64_t tokens, Epilogue epi, void* stream);
 }  // namespace
 
 size_t plane_bytes(int64_t rows, int64_t cols) { return scale_off(rows, cols) + (size_t) rows * sizeof(float); }
@@ -683,6 +701,7 @@ void quantize(const void* x, In in, int64_t rows, int64_t cols, int64_t ld, void
     quantize_into(x, in, rows, cols, ld, static_cast<int8_t*>(plane), plane_scales(plane, rows, cols), stream);
 }
 
+#if BASALT_CUDA_CC >= 90
 namespace {
 // gemm_segmented's schedule for a product of more than kGemvMaxT tokens: the tile (bt x br), its K splits, stream-K,
 // persistent CTAs. `ws_bytes` 0: no workspace.
@@ -752,12 +771,14 @@ Plan plan_of(const Segment* seg, int nseg, int64_t w_cols, int64_t tokens, int64
     return {Big::BT, Big::BR, 1, {}, t_big > sms};
 }
 }  // namespace
+#endif
 
 Route route(const Segment* seg, int nseg, int64_t w_cols, int64_t tokens, Epilogue epi, size_t ws_bytes) {
     Route r;
     if (tokens <= kGemvMaxT) return r;
     int64_t rows = 0;
     check(seg, nseg, w_cols, tokens, rows);
+#if BASALT_CUDA_CC >= 90
     const Plan pl = plan_of(seg, nseg, w_cols, tokens, rows, ws_bytes);
     r.bt = pl.bt;
     r.br = pl.br;
@@ -765,6 +786,10 @@ Route route(const Segment* seg, int nseg, int64_t w_cols, int64_t tokens, Epilog
     r.sk_ctas = pl.sk.ctas;
     r.persistent = pl.persist;
     for (int i = 0; i < nseg && pl.splits == 1; ++i) r.wide += wide_stores(seg[i], epi);
+#else
+    (void) epi;
+    (void) ws_bytes;
+#endif
     return r;
 }
 
@@ -779,6 +804,7 @@ void gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* ac
         }
     int64_t rows = 0;
     check(seg, nseg, w_cols, tokens, rows);
+#if BASALT_CUDA_CC >= 90
     const cudaStream_t st = (cudaStream_t) stream;
     int* part = static_cast<int*>(ws);
     Plan pl = plan_of(seg, nseg, w_cols, tokens, rows, part != nullptr ? ws_bytes : 0);
@@ -790,6 +816,11 @@ void gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* ac
     if (pl.bt == Small::BT) return launch<Small>(seg, nseg, w_cols, act, tokens, epi, st, pl.splits, part);
     if (pl.bt == Mid::BT && pl.br == Mid::BR) return launch<Mid>(seg, nseg, w_cols, act, tokens, epi, st);
     launch<Big>(seg, nseg, w_cols, act, tokens, epi, st, pl.splits, part, {}, pl.persist);
+#else
+    (void) ws;
+    (void) ws_bytes;
+    launch_gemv(seg, nseg, w_cols, act, tokens, epi, stream);
+#endif
 }
 
 void gemv_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* act, int64_t tokens, Epilogue epi, void* stream) {
@@ -799,6 +830,11 @@ void gemv_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* ac
                            (long long) tokens);
         std::exit(1);
     }
+    launch_gemv(seg, nseg, w_cols, act, tokens, epi, stream);
+}
+
+namespace {
+void launch_gemv(const Segment* seg, int nseg, int64_t w_cols, const void* act, int64_t tokens, Epilogue epi, void* stream) {
     Args p{};
     int64_t rows = 0;
     for (int i = 0; i < nseg; ++i) {
@@ -819,13 +855,21 @@ void gemv_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* ac
     const unsigned grid = (unsigned) ((rows + GV_WARPS - 1) / GV_WARPS);
     const cudaStream_t st = (cudaStream_t) stream;
     switch (tokens) {
-    case 1: gemv_kernel<1><<<grid, GV_WARPS * 32, 0, st>>>(p, act, w_cols); break;
-    case 2: gemv_kernel<2><<<grid, GV_WARPS * 32, 0, st>>>(p, act, w_cols); break;
-    case 3: case 4: gemv_kernel<4><<<grid, GV_WARPS * 32, 0, st>>>(p, act, w_cols); break;
-    default: gemv_kernel<8><<<grid, GV_WARPS * 32, 0, st>>>(p, act, w_cols); break;
+    case 1: gemv_kernel<1><<<grid, GV_WARPS * 32, 0, st>>>(p, act, w_cols, 0); break;
+    case 2: gemv_kernel<2><<<grid, GV_WARPS * 32, 0, st>>>(p, act, w_cols, 0); break;
+    case 3: case 4: gemv_kernel<4><<<grid, GV_WARPS * 32, 0, st>>>(p, act, w_cols, 0); break;
+    default: {
+        const int tiles = (p.ntok - 1) / kGemvMaxT + 1;
+        for (int t = 0; t < tiles; t += 65535) {
+            const int chunk = tiles - t < 65535 ? tiles - t : 65535;
+            gemv_kernel<kGemvMaxT><<<dim3(grid, (unsigned) chunk), GV_WARPS * 32, 0, st>>>(p, act, w_cols, t);
+        }
+        break;
+    }
     }
     ck("gemv");
 }
+}  // namespace
 
 void gemm(const void* w, int64_t w_rows, int64_t w_cols, const void* act, int64_t tokens, float* dst, int64_t ld_dst,
           Epilogue epi, void* stream) {

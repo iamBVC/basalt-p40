@@ -9,6 +9,7 @@
 #include <type_traits>
 
 namespace basalt::kernels {
+#if BASALT_CUDA_CC != 61
 namespace fp8_tma {
 
 namespace {
@@ -52,6 +53,7 @@ TmaMap fp8_tma_map(const std::uint8_t* pointer, int rows, int k, int block_rows,
 }
 
 }  // namespace fp8_tma
+#endif
 
 namespace {
 using namespace fp8_tma;
@@ -110,6 +112,55 @@ struct LinearF32Output {
     }
 };
 
+Fp8A8Operands operands(const Fp8A8Gemm& g) {
+    return {g.x, g.x_scales, g.w, reinterpret_cast<const __nv_bfloat16*>(g.w_scales), g.rows, g.k, g.tokens};
+}
+
+#if BASALT_CUDA_CC == 61
+struct SharedF32Output {
+    float* data;
+    const float* beta;
+    const float* routed;
+    int rows;
+
+    __device__ void store(int row, int token, float value) const {
+        const auto i = std::int64_t(token) * rows + row;
+        data[i] = fmaf(beta[token], value, routed != nullptr ? routed[i] : 0.0F);
+    }
+};
+
+template <bool SwiGlu, class Output>
+__global__ void fp8_a8_simt(Fp8A8Operands p, Output out, int token_tile_stride) {
+    __shared__ Fp8SimtTile tile;
+    const int row_base = blockIdx.x * Fp8SimtTile::kRows;
+    const int row = row_base + threadIdx.x;
+    const int rows = SwiGlu ? p.rows / 2 : p.rows;
+    for (int base = blockIdx.y * Fp8SimtTile::kTokens; base < p.tokens; base += token_tile_stride) {
+        const int token = base + threadIdx.y;
+        const float dot = tile.dot(p, base, row_base, 0, p.k);
+        float up = 0.0F;
+        if constexpr (SwiGlu) up = tile.dot(p, base, row_base + rows, 0, p.k);
+        if (row < rows && token < p.tokens) {
+            const float xs = p.x_scales[token];
+            const float value = dot * xs * __bfloat162float(p.scales[row]);
+            if constexpr (SwiGlu)
+                out.store(row, token, silu(value) * (up * xs * __bfloat162float(p.scales[row + rows])));
+            else
+                out.store(row, token, value);
+        }
+    }
+}
+
+template <bool SwiGlu = false, class Output>
+void gemm(const Fp8A8Gemm& g, Output out, cudaStream_t s) {
+    const int rows = SwiGlu ? g.rows / 2 : g.rows;
+    const int token_tiles = std::min(div_up(g.tokens, Fp8SimtTile::kTokens), kCudaGridYLimit);
+    const dim3 grid(div_up(rows, Fp8SimtTile::kRows), token_tiles);
+    fp8_a8_simt<SwiGlu><<<grid, dim3(Fp8SimtTile::kRows, Fp8SimtTile::kTokens), 0, s>>>(
+        operands(g), out, token_tiles * Fp8SimtTile::kTokens);
+    FP8_TMA_CUDA_CHECK(cudaGetLastError());
+}
+#else
 // The plain projection: NInfer's RTX 5090 tile tiers (32x64 for short windows, 64x128 mid, 128x128 bulk).
 using Thin = Fp8A8TmaMmaSchedule<32, 64, 128, 1, 2, 3, 2>;
 using Mid = Fp8A8TmaMmaSchedule<64, 128, 128, 2, 4, 3, 1>;
@@ -121,7 +172,7 @@ using Narrow = Fp8A8TmaMmaSchedule<64, 128, 128, 1, 4, 2, 2, Fp8MmaRaster::RowFa
 
 template <class Output>
 void gemm(const Fp8A8Gemm& g, Output out, cudaStream_t s) {
-    const Fp8A8Operands p{g.x, g.x_scales, g.w, reinterpret_cast<const __nv_bfloat16*>(g.w_scales), g.rows, g.k, g.tokens};
+    const Fp8A8Operands p = operands(g);
     if (g.tokens <= 32 || g.rows % 128 != 0)
         launch_fp8_a8_tma_mma<Thin>(p, out, LinearIdentityEpilogue{}, s);
     else if (g.tokens <= 256)
@@ -134,10 +185,11 @@ void gemm(const Fp8A8Gemm& g, Output out, cudaStream_t s) {
     } else
         launch_fp8_a8_tma_mma<Bulk>(p, out, LinearIdentityEpilogue{}, s);
 }
+#endif
 
 void check(const Fp8A8Gemm& g) {
     if (g.x == nullptr || g.x_scales == nullptr || g.w == nullptr || g.w_scales == nullptr || g.tokens <= 0 ||
-        g.k % 128 != 0 || g.rows % 64 != 0) {
+        g.k <= 0 || g.k % 128 != 0 || g.rows <= 0 || g.rows % 64 != 0) {
         basalt::log::error("basalt", "fp8 gemm: invalid operands (rows %d, k %d, tokens %d)", g.rows, g.k, g.tokens);
         std::abort();
     }
@@ -168,8 +220,11 @@ void fp8_a8_gemm_f32(const Fp8A8Gemm& g, float* y, void* stream) {
 void fp8_a8_swiglu_bf16(const Fp8A8Gemm& g, std::uint16_t* y, void* stream_) {
     check(g);
     const auto stream = (cudaStream_t) stream_;
-    const Fp8A8Operands p{g.x, g.x_scales, g.w, reinterpret_cast<const __nv_bfloat16*>(g.w_scales), g.rows, g.k, g.tokens};
     const LinearBf16Output out{reinterpret_cast<__nv_bfloat16*>(y), g.rows / 2};
+#if BASALT_CUDA_CC == 61
+    gemm<true>(g, out, stream);
+#else
+    const Fp8A8Operands p = operands(g);
     if (g.tokens <= 64) {
         using S = Fp8A8T16R64K128;
         launch_fp8_a8_mma<S>(p, out, SwiGluTokenMajorMmaEpilogue{}, stream, SwiGluTokenMajorMmaRows<S>{});
@@ -187,13 +242,17 @@ void fp8_a8_swiglu_bf16(const Fp8A8Gemm& g, std::uint16_t* y, void* stream_) {
         launch.template operator()<Fp8A8TmaMmaSchedule<64, 128, 128, 2, 4, 2, 2>>();
     else
         launch.template operator()<Fp8A8TmaMmaSchedule<128, 128, 128, 4, 4, 2, 1>>();
+#endif
 }
 
 void fp8_a8_shared_down_f32(const Fp8A8Gemm& g, const float* beta, const float* routed, float* y, void* stream_) {
     check(g);
     const auto stream = (cudaStream_t) stream_;
-    const Fp8A8Operands p{g.x, g.x_scales, g.w, reinterpret_cast<const __nv_bfloat16*>(g.w_scales), g.rows, g.k, g.tokens};
     const SharedF32Output out{y, beta, routed, g.rows};
+#if BASALT_CUDA_CC == 61
+    gemm(g, out, stream);
+#else
+    const Fp8A8Operands p = operands(g);
     if (g.tokens <= 64) {
         using S = Fp8A8T16R64K128;
         launch_fp8_a8_mma<S>(p, out, SharedA8Epilogue{}, stream);
@@ -204,6 +263,7 @@ void fp8_a8_shared_down_f32(const Fp8A8Gemm& g, const float* beta, const float* 
         using S = Fp8A8TmaMmaSchedule<64, 128, 128, 2, 4, 2, 2>;
         launch_fp8_a8_tma_mma<S>(p, out, SharedA8Epilogue{}, stream, nullptr);
     }
+#endif
 }
 
 }  // namespace basalt::kernels

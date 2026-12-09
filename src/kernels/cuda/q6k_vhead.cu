@@ -1,6 +1,7 @@
 // src/kernels/cuda/q6k_vhead.cu - see include/basalt/kernels/q6k_vhead.hpp.
 //
 // Built with --use_fast_math like native_mmvq.cu, whose Q6_K x q8_1 dot this repeats on rescored rows.
+#include "basalt/core/cuda_cc.hpp"
 #include "basalt/kernels/q6k_vhead.hpp"
 #include "basalt/kernels/dp4a.hpp"
 #include "basalt/kernels/head_proxy.cuh"
@@ -51,6 +52,7 @@ __host__ __device__ constexpr int v_warps(int bpr) { return v_quads(bpr) / 5; } 
 __host__ __device__ inline size_t vtiles(int64_t n) { return (size_t) (n / 16); }
 __host__ __device__ inline size_t vlevels_bytes(int bpr, int64_t n) { return vtiles(n) * (size_t) v_quads(bpr) * 32 * 16; }
 
+#if BASALT_CUDA_CC >= 80
 __device__ __forceinline__ float warp_sum(float x) {
 #pragma unroll
     for (int offset = WARP / 2; offset > 0; offset >>= 1) x += __shfl_xor_sync(0xffffffff, x, offset, WARP);
@@ -117,6 +119,7 @@ __device__ __forceinline__ void mma_s8(int (&c)[4], const uint32_t (&a)[4], uint
         : "=r"(c[0]), "=r"(c[1]), "=r"(c[2]), "=r"(c[3])
         : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1), "r"(0));
 }
+#endif
 
 // Copy layout, per tile of 16 rows and quad q of 32-weight groups (groups 4q..4q+3): one uint4 of levels per lane of
 // an m16n8k32 A fragment (word k: group 4q+k), then per row pair (g, g + 8) a uint4 of four half2 scales.  Word k of
@@ -158,6 +161,7 @@ __global__ void q6k_vproxy_pack_kernel(const Q6KBlock* __restrict__ q6, int64_t 
 // Approximate logits of every row into y, persistent blocks of WARPS warps (4 for BPR=10, 8 for BPR=20);
 // warp w holds groups 20w..20w+19 of every tile (its column fragments stay in registers) and the block adds the
 // partial sums in warp order.  Each block adds its per-column maximum to the histogram.
+#if BASALT_CUDA_CC >= 80
 template <int BPR, int NC>
 __global__ void __launch_bounds__(v_warps(BPR) * WARP) q6k_vscore_kernel(const uint4* __restrict__ wq,
                                                                           const uint4* __restrict__ sc,
@@ -473,6 +477,7 @@ void vhead_dispatch(const void* proxy, const void* weights, const void* x_q8_1, 
     launch_pdl(q6k_vrescore_kernel<BPR>, dim3((unsigned) sms[dev]), dim3(VRESCORE), vrescore_smem<BPR>(ncols), s,
                (const Q6KBlock*) weights, (const Q81Block*) x_q8_1, y, n_out, ncols, (const VScratch*) vs, col_from);
 }
+#endif
 
 template <int BPR>
 void vproxy_pack_dispatch(const void* q6k_rows, int64_t n, void* proxy, cudaStream_t s) {
@@ -515,17 +520,18 @@ void q6k_vproxy_pack(const void* q6k_rows, int n_in, int64_t n, void* proxy, voi
 size_t q6k_vhead_scratch_bytes() { return sizeof(VScratch); }
 
 bool q6k_vhead_supported(int n_in, int n_out, int ncols) {
-    return vhead_bpr(n_in) != 0 && n_out > 0 && n_out % 16 == 0 && n_out <= (1 << 18) && ncols >= 1 &&
+    return core::kCudaCC >= 80 && vhead_bpr(n_in) != 0 && n_out > 0 && n_out % 16 == 0 && n_out <= (1 << 18) && ncols >= 1 &&
            ncols <= 8;
 }
 
 void q6k_vhead(const void* proxy, const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols,
                void* scratch, void* stream, const int* col_from) {
-    const int bpr = vhead_bpr(n_in);
     if (!q6k_vhead_supported(n_in, n_out, ncols) || !proxy || !weights || !x_q8_1 || !y || !scratch) {
         basalt::log::error("basalt", "q6k_vhead: unsupported shape (n_in %d, n_out %d, ncols %d)", n_in, n_out, ncols);
         std::exit(1);
     }
+#if BASALT_CUDA_CC >= 80
+    const int bpr = vhead_bpr(n_in);
     const auto s = (cudaStream_t) stream;
     VScratch* vs = (VScratch*) scratch;
     if (bpr == 10) vhead_dispatch<10>(proxy, weights, x_q8_1, y, n_out, ncols, vs, col_from, s);
@@ -535,6 +541,10 @@ void q6k_vhead(const void* proxy, const void* weights, const void* x_q8_1, float
         basalt::log::error("basalt", "q6k_vhead: %s", cudaGetErrorString(e));
         std::exit(1);
     }
+#else
+    (void) stream;
+    (void) col_from;
+#endif
 }
 
 }  // namespace basalt::kernels

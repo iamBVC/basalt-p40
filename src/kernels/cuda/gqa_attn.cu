@@ -82,18 +82,23 @@ struct DevDecSegs {
     int kv_stride = 1;
     int64_t cap = 0;
 };
+#if BASALT_CUDA_CC == 61
+struct PascalSeg {
+    int row0[2];
+    const __half* kc;
+    const __half* vc;
+    KvInt8 q8;
+    KvFar far_kv;
+    Range r;
+};
+#endif
 __device__ __forceinline__ int seg_of(const int* first, int n, int i) {
     int k = 0;
     while (k + 1 < n && i >= first[k + 1]) ++k;
     return k;
 }
-__device__ __forceinline__ int seg_n(const DecSegs& s) { return s.n; }
 __device__ __forceinline__ int seg_n(const DevDecSegs& s) { return s.meta->n; }
-__device__ __forceinline__ const int* seg_row0(const DecSegs& s) { return s.row0; }
 __device__ __forceinline__ const int* seg_row0(const DevDecSegs& s) { return s.meta->row0; }
-__device__ __forceinline__ const int* seg_tile0(const DecSegs& s) { return s.tile0; }
-__device__ __forceinline__ const int* seg_tile0(const DevDecSegs& s) { return s.meta->tile0; }
-__device__ __forceinline__ Range seg_range(const DecSegs& s, int k) { return s.r[k]; }
 __device__ __forceinline__ Range seg_range(const DevDecSegs& s, int k) {
     Range r;
     r.cap = s.cap;
@@ -101,14 +106,29 @@ __device__ __forceinline__ Range seg_range(const DevDecSegs& s, int k) {
     r.tree_mask = s.meta->tree_mask[k];
     return r;
 }
-__device__ __forceinline__ const __half* seg_kc(const DecSegs& s, int k) { return s.kc[k]; }
 __device__ __forceinline__ const __half* seg_kc(const DevDecSegs& s, int k) { return (const __half*) s.kv[(size_t) k * (size_t) s.kv_stride].kc; }
-__device__ __forceinline__ const __half* seg_vc(const DecSegs& s, int k) { return s.vc[k]; }
 __device__ __forceinline__ const __half* seg_vc(const DevDecSegs& s, int k) { return (const __half*) s.kv[(size_t) k * (size_t) s.kv_stride].vc; }
-__device__ __forceinline__ KvInt8 seg_q8(const DecSegs& s, int k) { return s.q8[k]; }
 __device__ __forceinline__ KvInt8 seg_q8(const DevDecSegs& s, int k) { return s.kv[(size_t) k * (size_t) s.kv_stride].q8; }
-__device__ __forceinline__ KvFar seg_far(const DecSegs& s, int k) { return s.far_kv[k]; }
 __device__ __forceinline__ KvFar seg_far(const DevDecSegs& s, int k) { return s.kv[(size_t) k * (size_t) s.kv_stride].far_kv; }
+#if BASALT_CUDA_CC == 61
+__device__ __forceinline__ int seg_n(const PascalSeg&) { return 1; }
+__device__ __forceinline__ const int* seg_row0(const PascalSeg& s) { return s.row0; }
+__device__ __forceinline__ Range seg_range(const PascalSeg& s, int) { return s.r; }
+__device__ __forceinline__ const __half* seg_kc(const PascalSeg& s, int) { return s.kc; }
+__device__ __forceinline__ const __half* seg_vc(const PascalSeg& s, int) { return s.vc; }
+__device__ __forceinline__ KvInt8 seg_q8(const PascalSeg& s, int) { return s.q8; }
+__device__ __forceinline__ KvFar seg_far(const PascalSeg& s, int) { return s.far_kv; }
+#else
+__device__ __forceinline__ int seg_n(const DecSegs& s) { return s.n; }
+__device__ __forceinline__ const int* seg_row0(const DecSegs& s) { return s.row0; }
+__device__ __forceinline__ const int* seg_tile0(const DecSegs& s) { return s.tile0; }
+__device__ __forceinline__ const int* seg_tile0(const DevDecSegs& s) { return s.meta->tile0; }
+__device__ __forceinline__ Range seg_range(const DecSegs& s, int k) { return s.r[k]; }
+__device__ __forceinline__ const __half* seg_kc(const DecSegs& s, int k) { return s.kc[k]; }
+__device__ __forceinline__ const __half* seg_vc(const DecSegs& s, int k) { return s.vc[k]; }
+__device__ __forceinline__ KvInt8 seg_q8(const DecSegs& s, int k) { return s.q8[k]; }
+__device__ __forceinline__ KvFar seg_far(const DecSegs& s, int k) { return s.far_kv[k]; }
+#endif
 __device__ __forceinline__ int64_t row_hi(const Range& r, int t) {
     return r.causal ? row_pos0(r) + t + 1 : (r.pos_dev ? row_pos0(r) + r.hi : r.hi);
 }
@@ -159,6 +179,7 @@ __global__ void __launch_bounds__(HD) decode_merge_kernel(const float* part, int
 // the splits a row's chunks go to: from the capacity's chunks alone
 int decode_splits(int64_t n_chunks) { return (int) std::max<int64_t>(1, std::min<int64_t>(kDecSplits, n_chunks)); }
 
+#if BASALT_CUDA_CC != 61
 // ---------------------------------------------------------------- prompt: shared helpers
 __device__ __forceinline__ unsigned smem_u32(const void* p) { return (unsigned) __cvta_generic_to_shared(p); }
 __device__ __forceinline__ void ldsm_x2(unsigned& r0, unsigned& r1, const void* p) {
@@ -803,6 +824,159 @@ void launch_segs(const float* q, int n_head, int n_kv, DecSegs& segs, float* scr
                (const float*) scratch, n_head, gx, out, gate_q, gated16, segs);
     check("gqa decode attention/merge");
 }
+#endif
+
+#if BASALT_CUDA_CC == 61
+template <int Dim, bool Value>
+__device__ __forceinline__ float pascal_kv(const __half* f16, const KvInt8& q8, int64_t cell, int n_kv, int kvh, int d) {
+    if (!q8.k) return __half2float(kv_head(f16, q8.cs, cell, n_kv, kvh, Dim)[d]);
+    const int8_t* codes = Value ? q8.v : q8.k;
+    if (q8.k8v5) {
+        if constexpr (Value) {
+            const auto* blocks = kv_head(reinterpret_cast<const block_q5_1_kv*>(codes), q8.cs, cell, n_kv, kvh, Dim / K8V5_BLOCK);
+            return __half2float(__float2half_rn(kv8_q5_value(blocks[d / K8V5_BLOCK], d % K8V5_BLOCK)));
+        } else {
+            const auto* blocks = kv_head(reinterpret_cast<const block_q8_0_kv*>(codes), q8.cs, cell, n_kv, kvh, Dim / K8V5_BLOCK);
+            return __half2float(__float2half_rn(kv8_q8_value(blocks[d / K8V5_BLOCK], d % K8V5_BLOCK)));
+        }
+    }
+    const uint16_t* scales = Value ? q8.vs : q8.ks;
+    if (q8.fp4) {
+        const uint8_t* bytes = kv_head(reinterpret_cast<const uint8_t*>(codes), q8.cs, cell, n_kv, kvh, Dim / 2);
+        const uint8_t* scale_bytes = kv_head(reinterpret_cast<const uint8_t*>(scales), q8.cs, cell, n_kv, kvh, Dim / 16);
+        const unsigned code = (bytes[d / 2] >> ((d % 2) * 4)) & 15;
+        const float decoded = kv4_e2m1_value14(code) * (16384.0f * kv4_e4m3_value(scale_bytes[d / 16]));
+        return __half2float(__float2half_rn(decoded));
+    }
+    const float scale = __half2float(__ushort_as_half(kv_head(scales, q8.cs, cell, n_kv, kvh, Dim / 64)[d / 64]));
+    const int code = kv_head(codes, q8.cs, cell, n_kv, kvh, Dim)[d];
+    return __half2float(__float2half_rn(code * scale));
+}
+
+__device__ __forceinline__ float pascal_load(const float* p) { return *p; }
+__device__ __forceinline__ float pascal_load(const uint16_t* p) { return __bfloat162float(__ushort_as_bfloat16(*p)); }
+__device__ __forceinline__ void pascal_store(float* p, float v) { *p = v; }
+__device__ __forceinline__ void pascal_store(uint16_t* p, float v) { *p = __bfloat16_as_ushort(__float2bfloat16_rn(v)); }
+
+// Each warp owns one query head and keeps its output in registers. Decode retains the chunk-to-split map used by
+// the merge kernel. Prompt attention streams its causal range directly without requiring a split workspace.
+constexpr int kPascalWarps = 4;
+template <int Dim, bool Prompt, class IO, class SegView>
+__global__ void pascal_attention_kernel(const IO* q, int n_head, int n_kv, int rows, const SegView segs,
+                                        float scale, float* part, IO* out) {
+    const int64_t index = (int64_t) blockIdx.x * kPascalWarps + threadIdx.x / 32;
+    if (index >= (int64_t) rows * n_head) return;
+    const int row = (int) (index / n_head), h = (int) (index % n_head);
+    const int kvh = h / (n_head / n_kv), lane = threadIdx.x % 32;
+    const int* row0 = seg_row0(segs);
+    const int sk = seg_of(row0, seg_n(segs), row), t = row - row0[sk];
+    const Range r = seg_range(segs, sk);
+    const int64_t own = row_pos0(r), lo = row_lo(r, t), hi = row_hi(r, t);
+    const int64_t base = Prompt ? 0 : row_base_from(r, own);
+    const int64_t first = Prompt ? 0 : (base + blockIdx.y) * CHUNK;
+    const int64_t stride = Prompt ? CHUNK : (int64_t) gridDim.y * CHUNK;
+    if (first >= hi && !Prompt && blockIdx.y != 0) return;
+    const KvInt8 q8 = seg_q8(segs, sk);
+    KvFar far = seg_far(segs, sk);
+    if (!q8.k) far.q8.cs = 0;
+    const __half* kc = seg_kc(segs, sk);
+    const __half* vc = seg_vc(segs, sk);
+    float query[Dim / 32], accum[Dim / 32] = {};
+#pragma unroll
+    for (int i = 0; i < Dim / 32; ++i) {
+        const float value = pascal_load(q + index * Dim + i * 32 + lane);
+        if constexpr (Prompt)
+            query[i] = q8.k && !q8.k8v5 ? value : __half2float(__float2half_rn(value));
+        else
+            query[i] = __half2float(__float2half_rn(value * scale));
+    }
+    float peak = kNeg, sum = 0.0f;
+    for (int64_t chunk = first; chunk < hi; chunk += stride) {
+        const int64_t end = min(chunk + CHUNK, hi);
+        const int64_t start = max(chunk, lo);
+        int64_t slot = Prompt ? start : start % r.cap;
+        for (int64_t pos = start; pos < end; ++pos) {
+            int64_t cell = slot++;
+            if constexpr (!Prompt) {
+                if (slot == r.cap) slot = 0;
+            }
+            if (!row_vis(r, t, pos, lo, hi, own)) continue;
+            const bool use_far = kv_far(far, cell);
+            const KvInt8& cache = use_far ? far.q8 : q8;
+            const __half* keys = use_far ? (const __half*) far.k : kc;
+            const __half* values = use_far ? (const __half*) far.v : vc;
+            float dot = 0.0f;
+#pragma unroll
+            for (int i = 0; i < Dim / 32; ++i)
+                dot = fmaf(query[i], pascal_kv<Dim, false>(keys, cache, cell, n_kv, kvh, i * 32 + lane), dot);
+            const float score = warp_sum(dot) * (Prompt ? scale : 1.0f);
+            const float new_peak = fmaxf(peak, score);
+            const float old_weight = exp2f(peak - new_peak), weight = exp2f(score - new_peak);
+            sum = fmaf(sum, old_weight, weight);
+#pragma unroll
+            for (int i = 0; i < Dim / 32; ++i) {
+                const float v = pascal_kv<Dim, true>(values, cache, cell, n_kv, kvh, i * 32 + lane);
+                accum[i] = fmaf(v, weight, accum[i] * old_weight);
+            }
+            peak = new_peak;
+        }
+    }
+    if constexpr (Prompt) {
+#pragma unroll
+        for (int i = 0; i < Dim / 32; ++i) pascal_store(out + index * Dim + i * 32 + lane, accum[i] / sum);
+    } else {
+        float* p = part + (index * gridDim.y + blockIdx.y) * (Dim + 2);
+        if (lane == 0) {
+            p[0] = peak;
+            p[1] = sum;
+        }
+#pragma unroll
+        for (int i = 0; i < Dim / 32; ++i) p[2 + i * 32 + lane] = accum[i];
+    }
+}
+
+dim3 pascal_grid(int64_t rows, int heads, int splits) {
+    return dim3((unsigned) ((rows * heads + kPascalWarps - 1) / kPascalWarps), (unsigned) splits);
+}
+
+template <int Dim, class SegView>
+void launch_pascal_decode(const float* q, int n_head, int n_kv, int rows, const SegView& segs, int splits,
+                          float* scratch, float* out, const float* gate_q, uint16_t* gated16, cudaStream_t s) {
+    const float scale = 1.4426950408889634f / sqrtf((float) Dim);
+    pascal_attention_kernel<Dim, false, float, SegView><<<pascal_grid(rows, n_head, splits), kPascalWarps * 32, 0, s>>>(
+        q, n_head, n_kv, rows, segs, scale, scratch, nullptr);
+    check("gqa decode attention");
+    decode_merge_kernel<Dim, SegView><<<dim3((unsigned) n_head, (unsigned) rows), Dim, 0, s>>>(
+        scratch, n_head, splits, out, gate_q, gated16, segs);
+    check("gqa decode attention/merge");
+}
+
+template <int Dim>
+void launch_segs(const float* q, int n_head, int n_kv, DecSegs& segs, float* scratch, int n_chunks, float* out, cudaStream_t s,
+                 const float* gate_q = nullptr, uint16_t* gated16 = nullptr, bool wide = false) {
+    const int splits = decode_splits(wide ? std::max(1, n_chunks / 4) : n_chunks);
+    for (int k = 0; k < segs.n; ++k) {
+        const int rows = segs.row0[k + 1] - segs.row0[k];
+        const int64_t offset = (int64_t) segs.row0[k] * n_head * Dim;
+        const int64_t partial_offset = (int64_t) segs.row0[k] * n_head * splits * (Dim + 2);
+        const PascalSeg seg{{0, rows}, segs.kc[k], segs.vc[k], segs.q8[k], segs.far_kv[k], segs.r[k]};
+        launch_pascal_decode<Dim>(q + offset, n_head, n_kv, rows, seg, splits, scratch + partial_offset,
+                                  out ? out + offset : nullptr, gate_q ? gate_q + 2 * offset : nullptr,
+                                  gated16 ? gated16 + offset : nullptr, s);
+    }
+}
+
+template <class IO>
+void launch_pascal_prompt(const IO* q, const uint16_t* kc, const uint16_t* vc, int n_head, int n_kv,
+                          int64_t pos0, int64_t rows, IO* out, KvInt8 q8, KvFar far, cudaStream_t s) {
+    Range r;
+    r.pos0 = pos0;
+    const PascalSeg seg{{0, (int) rows}, (const __half*) kc, (const __half*) vc, q8, far, r};
+    pascal_attention_kernel<HD, true, IO, PascalSeg><<<pascal_grid(rows, n_head, 1), kPascalWarps * 32, 0, s>>>(
+        q, n_head, n_kv, (int) rows, seg, kScaleLog2, nullptr, out);
+    check("gqa prompt attention");
+}
+#endif
 
 template <int HD>
 void launch_window(const float* q, const uint16_t* kc, const uint16_t* vc, int n_head, int n_kv, const Range& r, int T,
@@ -818,6 +992,14 @@ void launch_window(const float* q, const uint16_t* kc, const uint16_t* vc, int n
     launch_segs<HD>(q, n_head, n_kv, segs, scratch, n_chunks, out, s, gate_q, gated16);
 }
 
+constexpr int PNW = 6, PROWS = 16 * PNW, PBN = 32;
+
+__device__ __forceinline__ float io_ld(const float* p) { return *p; }
+__device__ __forceinline__ float io_ld(const __nv_bfloat16* p) { return __bfloat162float(*p); }
+__device__ __forceinline__ void io_st1(float* p, float v) { *p = v; }
+__device__ __forceinline__ void io_st1(__nv_bfloat16* p, float v) { *p = __float2bfloat16_rn(v); }
+
+#if BASALT_CUDA_CC != 61
 __device__ __forceinline__ void mma16832_u8s8(int (&c)[4], unsigned a0, unsigned a1, unsigned a2, unsigned a3, unsigned b0,
                                               unsigned b1) {
     asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.u8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
@@ -859,7 +1041,6 @@ __device__ __forceinline__ float quad_sum(float v) {
 // a K/V tile is read once for every head of the group.  Warp w owns rows 16 w .. 16 w + 15.  Cells stream in tiles of
 // 32.  QK^T on fp16 tensor cores with fp32 accumulation; P V on fp16 tensor cores accumulating each 32-cell tile in
 // fp16, added to the fp32 output.  Online softmax in fp32.
-constexpr int PNW = 6, PROWS = 16 * PNW, PBN = 32;
 constexpr int LDH = HD + 8;    // padded fp16 row (halves)
 
 struct PromptSmem16 {
@@ -1026,15 +1207,11 @@ constexpr int I8_STAGE = 2 * I8_TILE + 2 * I8BC * 4 * 2;   // K, V codes and the
 template <int W> constexpr int i8_smem() { return W * 16 * HD + 2 * I8_STAGE; }
 
 // IO: the queries and the output rows in FP32 or BF16 (the prompt chunk's)
-__device__ __forceinline__ float io_ld(const float* p) { return *p; }
-__device__ __forceinline__ float io_ld(const __nv_bfloat16* p) { return __bfloat162float(*p); }
 __device__ __forceinline__ void io_st4(float* p, float4 v) { *reinterpret_cast<float4*>(p) = v; }
 __device__ __forceinline__ void io_st4(__nv_bfloat16* p, float4 v) {
     const __nv_bfloat162 a = __floats2bfloat162_rn(v.x, v.y), b = __floats2bfloat162_rn(v.z, v.w);
     *reinterpret_cast<uint2*>(p) = make_uint2(*reinterpret_cast<const unsigned*>(&a), *reinterpret_cast<const unsigned*>(&b));
 }
-__device__ __forceinline__ void io_st1(float* p, float v) { *p = v; }
-__device__ __forceinline__ void io_st1(__nv_bfloat16* p, float v) { *p = __float2bfloat16_rn(v); }
 __device__ __forceinline__ void io_st2(float* p, float2 v) { *reinterpret_cast<float2*>(p) = v; }
 __device__ __forceinline__ void io_st2(__nv_bfloat16* p, float2 v) {
     const __nv_bfloat162 h = __floats2bfloat162_rn(v.x, v.y);
@@ -1569,6 +1746,7 @@ void launch_prompt_k8v5(const IO* q, KvInt8 q8, int n_head, int n_kv, int64_t po
     prompt_k8v5_kernel<IO><<<grid, PNW * 32, sizeof(PromptSmem16), st>>>(q, q8, n_head, n_kv, pos0, T, out);
     check("gqa_prompt_attn");
 }
+#endif
 
 // The normalized 256-point Hadamard transform of each row: K8V5's attention output is a mix of rotated values, so it is
 // turned once here (orthonormal, its own inverse). One warp per row, 8 values per lane.
@@ -1615,6 +1793,8 @@ void rotate_rows(IO* x, int64_t rows, cudaStream_t st) {
     check("kv8 rotate rows");
 }
 
+std::atomic<int> plan_device{-1};   // gqa_prompt_plan_device
+#if BASALT_CUDA_CC != 61
 // The int8 launch's block shape and key splits, as Infernix plans them (int8_fast_prompt_plan): a launch takes about
 // (waves) x (visible cells / splits) sweeps of one cell by an 8-warp block; a 4-warp block covers half the rows in 0.8 of
 // that time, unsplit; a split launch also writes and merges every split's rows, about half a cell's sweep per row, split
@@ -1622,7 +1802,6 @@ void rotate_rows(IO* x, int64_t rows, cudaStream_t st) {
 struct I8Plan {
     int warps = 8, splits = 1;
 };
-std::atomic<int> plan_device{-1};   // gqa_prompt_plan_device
 I8Plan plan_prompt_i8(int n_head, int64_t T, int64_t cells, size_t split_floats) {
     constexpr int kMaxSplits = 8;
     int dev = plan_device.load(std::memory_order_relaxed), sms = 0;
@@ -1645,6 +1824,7 @@ I8Plan plan_prompt_i8(int n_head, int64_t T, int64_t cells, size_t split_floats)
     }
     return best;
 }
+#endif
 
 // A thread per 16-value NVFP4 group, four threads per int8 group of 64: the decoded values (code x scale, exact in fp32)
 // rounded by the int8 cache's write rule.  K and V alike.
@@ -1749,6 +1929,9 @@ void gqa_decode_attn_segs(const float* q, int n_head, int n_kv, const GqaSeg* se
 }
 
 int gqa_decode_segs_dev_ntl(int tiles1, int tiles2, int64_t max_cells, bool i8, bool f4) {
+#if BASALT_CUDA_CC == 61
+    return 1;
+#else
     // Two-tile CTAs pay extra per-CTA work, so only switch when NTL=2 cuts total batch tiles by more than a quarter
     // (4 * tiles2 < 3 * tiles1: always true for a single wide segment, while keeping narrow-dominated mixed batches on NTL=1).
     if (tiles1 < 1 || tiles2 < 1 || 4 * tiles2 >= 3 * tiles1 || max_cells < 1) return 1;
@@ -1761,6 +1944,7 @@ int gqa_decode_segs_dev_ntl(int tiles1, int tiles2, int64_t max_cells, bool i8, 
     else if (i8) ok = ensure_decode_dyn_smem<256, true, false, DevDecSegs>(smem2);
     else ok = ensure_decode_dyn_smem<256, false, false, DevDecSegs>(smem2);
     return ok ? 2 : 1;
+#endif
 }
 
 void gqa_decode_attn_segs_dev(const float* q, int n_head, int n_kv, int rows, int total_tiles, const AttnBatchMeta* meta,
@@ -1773,10 +1957,13 @@ void gqa_decode_attn_segs_dev(const float* q, int n_head, int n_kv, int rows, in
     }
     const int n_chunks = (int) ((max_cells + CHUNK - 1) / CHUNK);
     const int gx = decode_splits(n_chunks);
-    const float scale = 1.4426950408889634f / sqrtf(256.0f);
     const DevDecSegs segs{meta, kv, kv_stride, max_cells};
-    const dim3 grid((unsigned) gx, (unsigned) n_kv, (unsigned) total_tiles);
     const cudaStream_t s = (cudaStream_t) stream;
+#if BASALT_CUDA_CC == 61
+    launch_pascal_decode<256>(q, n_head, n_kv, rows, segs, gx, scratch, out, gate_q, gated16, s);
+#else
+    const float scale = 1.4426950408889634f / sqrtf(256.0f);
+    const dim3 grid((unsigned) gx, (unsigned) n_kv, (unsigned) total_tiles);
     constexpr size_t smem2 = decode_mma_dyn_smem<256, 2>();
     if (ntl == 2) {
         const bool ok = (i8 && f4) ? ensure_decode_dyn_smem<256, true, true, DevDecSegs>(smem2)
@@ -1804,6 +1991,7 @@ void gqa_decode_attn_segs_dev(const float* q, int n_head, int n_kv, int rows, in
     launch_pdl(decode_merge_kernel<256, DevDecSegs>, dim3((unsigned) n_head, (unsigned) rows), dim3(256), 0, s,
                (const float*) scratch, n_head, gx, out, gate_q, gated16, segs);
     check("gqa decode attention/merge dev");
+#endif
 }
 
 void gqa_window_attn(const float* q, const uint16_t* k_cache, const uint16_t* v_cache, int n_head, int n_kv, int head_dim,
@@ -1882,6 +2070,7 @@ void gqa_window_attn_segs(const float* q, int n_head, int n_kv, int head_dim, co
 void gqa_prompt_plan_device(int device) { plan_device.store(device, std::memory_order_relaxed); }
 
 void gqa_warmup() {
+#if BASALT_CUDA_CC != 61
     constexpr size_t smem2 = decode_mma_dyn_smem<256, 2>();
     (void) ensure_decode_dyn_smem<256, false, false, DecSegs>(smem2);
     (void) ensure_decode_dyn_smem<256, true, false, DecSegs>(smem2);
@@ -1889,6 +2078,7 @@ void gqa_warmup() {
     (void) ensure_decode_dyn_smem<256, false, false, DevDecSegs>(smem2);
     (void) ensure_decode_dyn_smem<256, true, false, DevDecSegs>(smem2);
     (void) ensure_decode_dyn_smem<256, true, true, DevDecSegs>(smem2);
+#endif
 }
 
 size_t gqa_prompt_split_floats(int64_t T, int n_head, int splits) {
@@ -1903,6 +2093,9 @@ void gqa_prompt_attn_bf16(const uint16_t* q, int n_head, int n_kv, int64_t pos0,
         std::exit(1);
     }
     const cudaStream_t st = (cudaStream_t) stream;
+#if BASALT_CUDA_CC == 61
+    launch_pascal_prompt(q, nullptr, nullptr, n_head, n_kv, pos0, T, out, q8, far_kv, st);
+#else
     const __nv_bfloat16* qb = reinterpret_cast<const __nv_bfloat16*>(q);
     __nv_bfloat16* ob = reinterpret_cast<__nv_bfloat16*>(out);
     if (q8.k8v5) {
@@ -1914,6 +2107,7 @@ void gqa_prompt_attn_bf16(const uint16_t* q, int n_head, int n_kv, int64_t pos0,
     else if (p.splits == 1) launch_prompt_i8<8, false>(qb, n_head, n_kv, (int) pos0, (int) T, ob, q8, 1, nullptr, st, far_kv);
     else launch_prompt_i8<8, true>(qb, n_head, n_kv, (int) pos0, (int) T, ob, q8, p.splits, split_scratch, st, far_kv);
     check("gqa_prompt_attn_bf16");
+#endif
 }
 
 void gqa_prompt_attn(const float* q, const uint16_t* k_cache, const uint16_t* v_cache, int n_head, int n_kv,
@@ -1925,6 +2119,9 @@ void gqa_prompt_attn(const float* q, const uint16_t* k_cache, const uint16_t* v_
         std::exit(1);
     }
     const cudaStream_t st = (cudaStream_t) stream;
+#if BASALT_CUDA_CC == 61
+    launch_pascal_prompt(q, k_cache, v_cache, n_head, n_kv, pos0, T, out, q8, far_kv, st);
+#else
     if (q8.k8v5) {
         launch_prompt_k8v5(q, q8, n_head, n_kv, pos0, T, out, st);
     } else if (q8.k) {
@@ -1949,6 +2146,7 @@ void gqa_prompt_attn(const float* q, const uint16_t* k_cache, const uint16_t* v_
                                                                          n_head, n_kv, pos0, T, out, far_kv, q8.cs);
     }
     check("gqa_prompt_attn");
+#endif
 }
 
 void kv8_rotate_rows(float* x, int64_t rows, void* stream) {

@@ -11,6 +11,12 @@
 #define BASALT_CUDA_CC 120
 #endif
 
+#if defined(__CUDACC__) && (!defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 700)
+#define BASALT_GRID_CONSTANT __grid_constant__
+#else
+#define BASALT_GRID_CONSTANT
+#endif
+
 namespace basalt::core {
 
 inline constexpr int kCudaCC = BASALT_CUDA_CC;          ///< 120 or 121

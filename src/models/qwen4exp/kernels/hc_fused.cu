@@ -1,3 +1,4 @@
+#include "basalt/kernels/dp4a.hpp"
 // src/models/qwen4exp/kernels/hc_fused.cu - see include/basalt/models/qwen4exp/kernels/hc_fused.hpp.
 //
 // Built WITHOUT fast math, like fused_gr.cu, so the hc arithmetic below is fused_gr.cu's expressions compiled the
@@ -1169,7 +1170,7 @@ constexpr int CAND_WORDS = 2 * NE + 2 * KT;   // hc_top10's shared memory per wa
 // I8: the int8-row form (HcFusedArgs::i8_down and i8_up), else the 8-bit copies: a kernel per form, so neither form's
 // code takes registers from the other's
 template <int T, bool DBG, bool I8>
-__global__ void __launch_bounds__(THREADS, 1) hc_fused_kernel(const __grid_constant__ HcLaunch L) {
+__global__ void __launch_bounds__(THREADS, 1) hc_fused_kernel(const BASALT_GRID_CONSTANT HcLaunch L) {
     extern __shared__ __align__(128) char smem[];
     __shared__ __align__(8) uint64_t bars[2];   // the up slice's copy, the router rows
     __shared__ __align__(8) uint64_t dbars[WARPS];   // the down items' rows, per warp
@@ -1396,7 +1397,7 @@ struct WideArgs {
     bool x_early;  // the x kernel releases its dependent at once
 };
 template <int T>
-__global__ void __launch_bounds__(THREADS, 1) hc_wide_x_kernel(const __grid_constant__ HcLaunch L, WideArgs W, int t0) {
+__global__ void __launch_bounds__(THREADS, 1) hc_wide_x_kernel(const BASALT_GRID_CONSTANT HcLaunch L, WideArgs W, int t0) {
     extern __shared__ __align__(128) char smem[];
     __shared__ __align__(8) uint64_t dbars[WARPS];
     __shared__ float s_ssp[MAXT * WARPS];
@@ -1493,7 +1494,7 @@ __global__ void __launch_bounds__(128) hc_wide_down_kernel(const int8_t* __restr
     }
 }
 // token blockIdx.x: cn_lo's rs, lo and inject from the window's sums, and lo's q8_1 blocks (one row a thread: LR = THREADS)
-__global__ void __launch_bounds__(THREADS) hc_wide_lo_kernel(const __grid_constant__ HcLaunch L, WideArgs W) {
+__global__ void __launch_bounds__(THREADS) hc_wide_lo_kernel(const BASALT_GRID_CONSTANT HcLaunch L, WideArgs W) {
     __shared__ float rs_s[HC];
     pdl_wait();
     pdl_launch_dependents();
@@ -1525,7 +1526,7 @@ __global__ void __launch_bounds__(THREADS) hc_wide_lo_kernel(const __grid_consta
     }
 }
 // token blockIdx.x, columns [256 blockIdx.y, +256): the up epilogue's arithmetic on the logits in xn
-__global__ void __launch_bounds__(THREADS) hc_wide_mix_kernel(const __grid_constant__ HcLaunch L) {
+__global__ void __launch_bounds__(THREADS) hc_wide_mix_kernel(const BASALT_GRID_CONSTANT HcLaunch L) {
     pdl_wait();
     pdl_launch_dependents();
     const HcFusedArgs& a = L.a;
@@ -1551,7 +1552,7 @@ __global__ void __launch_bounds__(THREADS) hc_wide_mix_kernel(const __grid_const
 // column's mix sums over sit in the four lanes g % 4 of one lane group and the values meet by shuffles; a column group's
 // q8_1 block is then formed a token a warp.
 constexpr int UPMIX_NT = 1;   // token tiles of 8 a block
-__global__ void __launch_bounds__(256) hc_wide_upmix_kernel(const __grid_constant__ HcLaunch L, WideArgs W, const int8_t* __restrict__ w8) {
+__global__ void __launch_bounds__(256) hc_wide_upmix_kernel(const BASALT_GRID_CONSTANT HcLaunch L, WideArgs W, const int8_t* __restrict__ w8) {
     __shared__ float mx[8 * UPMIX_NT][32];
     const HcFusedArgs& a = L.a;
     const int T = a.T;
@@ -2195,7 +2196,7 @@ __global__ void hold_sms_kernel(volatile int* go, int* started) {
         hold_smem[0] = 0;
         atomicAdd(started, 1);
         __threadfence_system();
-        while (*go == 0) __nanosleep(1000);
+        while (*go == 0) spin_pause(1000);
     }
 }
 }  // namespace

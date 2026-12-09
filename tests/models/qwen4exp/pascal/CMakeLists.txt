@@ -87,3 +87,33 @@ target_include_directories(mhc_prompt_pascal_parity PRIVATE "${root}/include")
 target_link_libraries(mhc_prompt_pascal_parity PRIVATE CUDA::cudart)
 add_test(NAME mhc_prompt_pascal_parity COMMAND mhc_prompt_pascal_parity)
 set_tests_properties(mhc_prompt_pascal_parity PROPERTIES TIMEOUT 30)
+
+add_executable(head_topk_pascal_parity
+  head_topk_parity.cu
+  "${root}/src/kernels/cuda/head_topk.cu")
+target_include_directories(head_topk_pascal_parity PRIVATE "${root}/include")
+target_compile_definitions(head_topk_pascal_parity PRIVATE BASALT_CUDA_CC=61)
+target_link_libraries(head_topk_pascal_parity PRIVATE CUDA::cudart)
+add_test(NAME head_topk_pascal_parity COMMAND head_topk_pascal_parity)
+set_tests_properties(head_topk_pascal_parity PROPERTIES TIMEOUT 60)
+
+add_executable(gdn_chunk_pascal_parity
+  "../prefill/gdn_chunk_parity.cu"
+  "${root}/src/kernels/cuda/gdn_prompt.cu")
+target_include_directories(gdn_chunk_pascal_parity PRIVATE "${root}/include")
+target_compile_definitions(gdn_chunk_pascal_parity PRIVATE BASALT_CUDA_CC=61)
+target_compile_options(gdn_chunk_pascal_parity PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--use_fast_math>)
+target_link_libraries(gdn_chunk_pascal_parity PRIVATE CUDA::cudart)
+add_test(NAME gdn_chunk_pascal_parity COMMAND gdn_chunk_pascal_parity 19)
+set_tests_properties(gdn_chunk_pascal_parity PROPERTIES TIMEOUT 120)
+
+add_executable(dense_projection_pascal_parity
+  dense_projection_parity.cu
+  "${root}/src/kernels/cuda/dense_ops.cu"
+  "${root}/src/kernels/cuda/q8_mma.cu"
+  "${root}/src/prefill/i8_gemm.cu")
+target_include_directories(dense_projection_pascal_parity PRIVATE "${root}/include" "${root}/src")
+target_compile_definitions(dense_projection_pascal_parity PRIVATE BASALT_CUDA_CC=61)
+target_link_libraries(dense_projection_pascal_parity PRIVATE CUDA::cudart)
+add_test(NAME dense_projection_pascal_parity COMMAND dense_projection_pascal_parity)
+set_tests_properties(dense_projection_pascal_parity PROPERTIES TIMEOUT 30)

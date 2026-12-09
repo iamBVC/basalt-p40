@@ -1,3 +1,4 @@
+#include "basalt/core/cuda_cc.hpp"
 // src/models/qwen4exp/kernels/mid_chain.cu - see include/basalt/models/qwen4exp/kernels/mid_chain.hpp.
 //
 // Its own translation unit: the device code of dense_tc.cu / gdn_window.cu / hc_fused.cu (and the helpers of
@@ -99,7 +100,7 @@ __device__ __forceinline__ void stamp_at(const MP& p, int b, int pt) {
 
 // TM: the window's rows, or (TM > RXT) their bound, the rows then read from p.T
 template <int TM, int FQ, int FZ, int FO, bool ST>
-__global__ void __launch_bounds__(CT, 1) k_mid(const __grid_constant__ MP p) {
+__global__ void __launch_bounds__(CT, 1) k_mid(const BASALT_GRID_CONSTANT MP p) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     const int T = TM <= RXT ? TM : p.T;
 #define STP(cond, pt) do { if constexpr (ST) { if (cond) stamp_at(p, b, pt); } } while (0)

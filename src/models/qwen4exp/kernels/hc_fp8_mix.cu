@@ -134,6 +134,7 @@ __device__ __forceinline__ Bf16x8Pack normalize8(const float (&v)[8], const floa
 
 // ---- outputs (mix/fp8/kernel/output.cuh) ----------------------------------------------------------------------------
 
+#if BASALT_CUDA_CC != 61
 struct UpOutput {
     const Bf* z;     // the normalized rows, BF16 [m][4H]
     float* x;        // the mixed rows, FP32 [m][H]
@@ -279,7 +280,9 @@ struct A8UpEpilogue {
     }
 };
 
-// ---- m > 2: the combine and the encoded down (fused_prefill.cuh, small.cuh) ---------------------------------------
+#endif
+
+// ---- the combine and the encoded down (fused_prefill.cuh, small.cuh) ----------------------------------------------
 
 template <int Parts, int Rows>
 struct Segment : G {
@@ -301,8 +304,8 @@ __global__ __launch_bounds__(256) void combine_stream_encode(Inputs o, const Bf*
     const int row = t * 4 + s;
     float v[8];
     // a programmatic launch: the down kernel's blocks are scheduled at once and wait for this grid themselves
-    if (tid == 0) trigger_dependents();
-    wait_for_dependencies();
+    if (tid == 0) pdl_launch_dependents();
+    pdl_wait();
     combine8<M>(o, t, row, tid * 8, v, sum, M != Mode::None || o.R_out != o.R ? o.R_out : nullptr);
     __shared__ float sums[8], inverse, warp_maxima[8], warp_dots[4][8], segment_scales[LocalParts];
     sum = block_reduce_sum<256>(sum, sums);
@@ -360,6 +363,7 @@ __global__ __launch_bounds__(256) void combine_stream_encode(Inputs o, const Bf*
     store_vec(codes + start, load_vec<uint2>(bits));
 }
 
+#if BASALT_CUDA_CC != 61
 // a stage for every K step of a partition: the CTA's weight tiles are all requested before the wait
 template <class Sg, int Columns>
 struct SmallDownSchedule : Fp8A8TmaMmaSchedule<Columns, Sg::kSmallRows, 128, Columns / 16, Sg::kSmallRows / 16,
@@ -448,6 +452,8 @@ __global__ __launch_bounds__(SmallDownSchedule<Sg, Columns>::kThreads, 1) void d
     }
 }
 
+#endif
+
 template <class Sg>
 inline int down_control_elements(int columns, bool injection) {
     return columns * Sg::kSegmentPartitions * (injection ? Sg::kStreams + 1 : 1);
@@ -458,8 +464,8 @@ template <class Sg, bool Injection, int PartialColumns>
 __global__ __launch_bounds__(Sg::kUpGroup) void finish_small_down(const float* partial, const Bf* weights,
                                                                   const float* control, std::uint8_t* codes,
                                                                   float* scales, float* injection, int columns) {
-    if (threadIdx.x == 0) trigger_dependents();
-    wait_for_dependencies();
+    if (threadIdx.x == 0) pdl_launch_dependents();
+    pdl_wait();
     const int tid = threadIdx.x, token = blockIdx.y, group = blockIdx.x;
     const int row = group * Sg::kUpGroup + tid;
     float sum = 0;
@@ -485,6 +491,39 @@ __global__ __launch_bounds__(Sg::kUpGroup) void finish_small_down(const float* p
     }
 }
 
+#if BASALT_CUDA_CC == 61
+template <class Sg>
+__global__ void down_simt(Fp8A8Operands p, float* partials) {
+    __shared__ Fp8SimtTile tile;
+    const int row_base = blockIdx.x * Fp8SimtTile::kRows;
+    const int token_base = blockIdx.y * Fp8SimtTile::kTokens;
+    const int part = blockIdx.z;
+    const float dot = tile.dot(p, token_base, row_base, part * Sg::kSegmentK, Sg::kSegmentK);
+    const int token = token_base + threadIdx.y;
+    const int row = row_base + threadIdx.x;
+    if (token < p.tokens)
+        partials[(token * Sg::kSegmentPartitions + part) * p.rows + row] = dot;
+}
+
+__global__ void up_simt(Fp8A8Operands p, const Bf* normalized, float* mixed) {
+    __shared__ Fp8SimtTile tile;
+    const int feature_base = blockIdx.x * Fp8SimtTile::kRows;
+    const int feature = feature_base + threadIdx.x;
+    const int token_base = blockIdx.y * Fp8SimtTile::kTokens;
+    const int token = token_base + threadIdx.y;
+    float sum = 0.0F;
+    for (int stream = 0; stream < G::kStreams; ++stream) {
+        const int stream_row_base = stream * G::kWidth;
+        const float dot = tile.dot(p, token_base, stream_row_base + feature_base, 0, p.k);
+        if (token < p.tokens) {
+            const int row = stream_row_base + feature;
+            const float gate = sigmoid(dot * p.x_scales[token] * __bfloat162float(p.scales[row]));
+            sum += __fmul_rn(gate, __bfloat162float(normalized[token * G::kTotal + row]));
+        }
+    }
+    if (token < p.tokens) mixed[token * G::kWidth + feature] = sum * .25F;
+}
+#else
 // ---- the up products --------------------------------------------------------------------------------------------
 
 template <class Sg, int Tokens>
@@ -794,6 +833,8 @@ __global__ __launch_bounds__(1024, 1) void combine_stream_down(Inputs o, const s
     }
 }
 
+#endif
+
 // ---- scratch, registry, dispatch ----------------------------------------------------------------------------------
 
 struct Scratch {
@@ -851,12 +892,14 @@ Scratch scratch() {
     return s;
 }
 
+#if BASALT_CUDA_CC != 61
 // every window width takes the same K segments (an E4M3 scale per 512 values of a stream row): a token's rounding does
 // not depend on the window it is in
 template <class F>
 decltype(auto) with_segments(int, F f) {
     return f.template operator()<Segment<16, 16>, 16>();
 }
+#endif
 
 template <class F>
 decltype(auto) with_mode(Mode m, F&& f) {
@@ -875,6 +918,50 @@ struct Read {
     float* mixed;        // [m][H]
 };
 
+#if BASALT_CUDA_CC == 61
+using SimtSegment = Segment<hi::kDownParts, 16>;
+
+void launch_simt_down(const Read& r, Mode mode, Scratch s, cudaStream_t stream) {
+    using Sg = SimtSegment;
+    const int m = r.in.columns;
+    const dim3 block(Fp8SimtTile::kRows, Fp8SimtTile::kTokens);
+    const dim3 grid(G::kRank / Fp8SimtTile::kRows, div_up(m, Fp8SimtTile::kTokens), Sg::kSegmentPartitions);
+    const auto* scales = reinterpret_cast<const Bf*>(r.down.scales);
+    const Fp8A8Operands p{s.codes, s.controls, r.down.codes, scales, G::kRank, G::kTotal, m};
+    with_mode(mode, [&]<Mode M>() {
+        const auto submit = [&]<bool Inject>() {
+            combine_stream_encode<Sg, M, Inject><<<m * G::kStreams, 256, 0, stream>>>(
+                r.in, r.inject, s.codes, s.controls, s.normalized);
+            FP8_TMA_CUDA_CHECK(cudaGetLastError());
+            down_simt<Sg><<<grid, block, 0, stream>>>(p, s.partials);
+            FP8_TMA_CUDA_CHECK(cudaGetLastError());
+            const int controls = down_control_elements<Sg>(m, Inject);
+            finish_small_down<Sg, Inject, Fp8SimtTile::kTokens>
+                <<<dim3(G::kRank / Sg::kUpGroup, m), Sg::kUpGroup, 0, stream>>>(
+                    s.partials, scales, s.controls, s.codes, s.controls + controls, r.inject_out, m);
+            FP8_TMA_CUDA_CHECK(cudaGetLastError());
+        };
+        if (r.inject != nullptr)
+            submit.template operator()<true>();
+        else
+            submit.template operator()<false>();
+    });
+}
+
+void launch_simt_up(const Read& r, Scratch s, cudaStream_t stream) {
+    const int m = r.in.columns;
+    const float* scales = s.controls + down_control_elements<SimtSegment>(m, r.inject != nullptr);
+    const Fp8A8Operands p{s.codes, scales, r.up.codes, reinterpret_cast<const Bf*>(r.up.scales), G::kTotal, G::kRank, m};
+    const dim3 grid(G::kWidth / Fp8SimtTile::kRows, div_up(m, Fp8SimtTile::kTokens));
+    up_simt<<<grid, dim3(Fp8SimtTile::kRows, Fp8SimtTile::kTokens), 0, stream>>>(p, s.normalized, r.mixed);
+    FP8_TMA_CUDA_CHECK(cudaGetLastError());
+}
+
+void launch_simt(const Read& r, Mode mode, Scratch s, cudaStream_t stream) {
+    launch_simt_down(r, mode, s, stream);
+    launch_simt_up(r, s, stream);
+}
+#else
 // whether the stream route stages R' for the up kernel to copy to R_out
 bool stream_stages(const Read& r, Mode mode) { return mode != Mode::None || r.in.R_out != r.in.R; }
 
@@ -990,6 +1077,8 @@ void launch_encoded(const Read& r, Mode mode, Scratch s, cudaStream_t stream, bo
                                         (const float*) nullptr, (const float*) nullptr, (float*) nullptr));
 }
 
+#endif
+
 // The read's copies and inputs (false: w_down or w_up has no copy); an invalid read aborts.
 bool prepare_read(const HcFusedArgs& a, Read& r, Mode& mode) {
     {
@@ -1031,10 +1120,14 @@ bool hc_fp8_mix_read(const HcFusedArgs& a, void* stream_) {
     Mode mode{};
     if (!prepare_read(a, r, mode)) return false;
     const Scratch s = scratch();
+#if BASALT_CUDA_CC == 61
+    launch_simt(r, mode, s, stream);
+#else
     if (a.T <= kStreamColumns)
         launch_stream(r, mode, s, stream);
     else
         launch_encoded(r, mode, s, stream, true);
+#endif
     if (a.xq != nullptr) native_quantize_q8_1(a.mixed, a.xq, a.n_embd, a.T, stream);
     FP8_TMA_CUDA_CHECK(cudaGetLastError());
     return true;
@@ -1048,10 +1141,15 @@ bool read_on(const HcFusedArgs& a, Route route, void* stream_) {
     Mode mode{};
     if (!prepare_read(a, r, mode)) return false;
     const Scratch s = scratch();
+#if BASALT_CUDA_CC == 61
+    (void) route;
+    launch_simt(r, mode, s, stream);
+#else
     if (route == Route::Stream)
         launch_stream(r, mode, s, stream);
     else
         launch_encoded(r, mode, s, stream, route == Route::Encoded);
+#endif
     FP8_TMA_CUDA_CHECK(cudaGetLastError());
     return true;
 }
@@ -1062,10 +1160,17 @@ bool stream_kernel(const HcFusedArgs& a, bool up, void* stream_) {
     Mode mode{};
     if (!prepare_read(a, r, mode)) return false;
     const Scratch s = scratch_at(0);
+#if BASALT_CUDA_CC == 61
+    if (up)
+        launch_simt_up(r, s, stream);
+    else
+        launch_simt_down(r, mode, s, stream);
+#else
     if (up)
         launch_stream_up(r, mode, s, stream, true);
     else
         launch_stream_down(r, mode, s, stream);
+#endif
     return true;
 }
 

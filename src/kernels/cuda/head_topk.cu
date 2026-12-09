@@ -4,6 +4,7 @@
 // (fp8_mma_linear_topk_kernel and its schedules), src/ops/linear/topk/merge.cu, src/ops/linear/topk/workspace.h and the
 // score/id order keys of src/ops/common/cuda/reduce.cuh. The head here is the pack's int8 rows with FP32 row scales in
 // place of FP8 rows with BF16 scales: a code widens to BF16 exactly.
+#include "basalt/core/cuda_cc.hpp"
 #include "basalt/kernels/head_topk.hpp"
 #include "basalt/kernels/pdl.hpp"
 
@@ -23,6 +24,7 @@ constexpr int kMergeFanIn = 32;
 constexpr int kMaxChunk = 128;
 constexpr int kMergeThreads = 256, kMergeItems = 2;
 
+#if BASALT_CUDA_CC >= 80
 __device__ __forceinline__ int swizzle_xor_64(int row, int col) { return col ^ ((row & 7) << 3); }
 __device__ __forceinline__ unsigned smem_addr(const void* p) { return (unsigned) __cvta_generic_to_shared(p); }
 __device__ __forceinline__ void cp_async_ca(void* dst, const void* src, int bytes) {
@@ -48,6 +50,7 @@ __device__ __forceinline__ void mma_bf16(float (&c)[4], unsigned a0, unsigned a1
                  : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
                  : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
 }
+#endif
 
 // larger scores win, ties prefer lower ids; key 0 is below every score/id pair
 struct Greater {
@@ -67,11 +70,13 @@ __device__ __forceinline__ float score_of(uint64_t key) {
 }
 __device__ __forceinline__ int32_t id_of(uint64_t key) { return key == 0 ? -1 : (int32_t) (0xffffffffu - (uint32_t) key); }
 
+#if BASALT_CUDA_CC >= 80
 // two int8 codes as a BF16 pair (exact)
 __device__ __forceinline__ unsigned i8x2_to_bf16x2(unsigned w) {
     const __nv_bfloat162 p = __floats2bfloat162_rn((float) (int8_t) (w & 0xffu), (float) (int8_t) ((w >> 8) & 0xffu));
     return *reinterpret_cast<const unsigned*>(&p);
 }
+#endif
 
 struct Map {   // a chunk's column c -> its source row
     int first, block, per;
@@ -86,6 +91,7 @@ __device__ __forceinline__ int head_row(const int32_t* __restrict__ ids, int pos
 
 using WarpSort = cub::WarpMergeSort<uint64_t, 2, 32>;
 
+#if BASALT_CUDA_CC >= 80
 template <int TileColumns, int kBlockK>
 struct Schedule {
     static constexpr int kColumnWarps = TileColumns == 120 ? 3 : TileColumns <= 48 ? TileColumns / 8 : 2;
@@ -278,6 +284,40 @@ __global__ __launch_bounds__(Schedule<TileColumns, kBlockK>::kThreads, 2) void t
     }
 }
 
+#else
+constexpr int kScalarWarps = 8;
+__global__ void topk_scalar_kernel(const uint16_t* hidden, Map map, const int8_t* codes, const float* scales,
+                                   const int32_t* ids, int rows, uint64_t* partial, int groups) {
+    __shared__ uint64_t scores[kRowsPerProducer];
+    __shared__ typename WarpSort::TempStorage sort;
+    const int column = blockIdx.y;
+    const int start = blockIdx.x * kRowsPerProducer;
+    const auto* x = hidden + (int64_t) map.row(column) * kHidden;
+    const int lane = threadIdx.x & 31, warp = threadIdx.x / 32;
+    for (int r = warp; r < kRowsPerProducer; r += kScalarWarps) {
+        const int head = start + r < rows ? head_row(ids, start + r) : -1;
+        float s = 0.0f;
+        if (head >= 0) {
+            const auto* w = codes + (int64_t) head * kHidden;
+            for (int k = lane; k < kHidden; k += 32) {
+                s = fmaf(__uint_as_float((uint32_t) x[k] << 16), (float) w[k], s);
+            }
+            for (int d = 16; d > 0; d >>= 1) s += __shfl_xor_sync(0xffffffffu, s, d);
+        }
+        if (lane == 0) scores[r] = head >= 0 ? order_key(s * scales[head], head) : 0;
+    }
+    __syncthreads();
+    if (warp != 0) return;
+    uint64_t keys[2] = {scores[2 * lane], scores[2 * lane + 1]};
+    WarpSort(sort).Sort(keys, Greater{});
+    if (lane < kTop / 2) {
+        auto* out = partial + ((int64_t) column * groups + blockIdx.x) * kTop;
+        out[2 * lane] = keys[0];
+        out[2 * lane + 1] = keys[1];
+    }
+}
+#endif
+
 using MergeSort = cub::BlockMergeSort<uint64_t, kMergeThreads, kMergeItems>;
 
 __global__ __launch_bounds__(kMergeThreads, 2) void reduce_kernel(const uint64_t* __restrict__ input_keys,
@@ -331,6 +371,7 @@ __global__ __launch_bounds__(kMergeThreads, 2) void final_merge_kernel(const uin
 }
 
 
+#if BASALT_CUDA_CC >= 80
 // ---- a few columns: ninfer's fp8_grouped_ksplit_topk_kernel (fp8/kernel/sliced.cuh) over the int8 rows. A producer owns
 // 128 rows, 16 at a time; its 8 warps split K (64 each of a 512-wide group), the CTA sums their partials, and each column
 // keeps its best 16 across the producer's rows.
@@ -513,22 +554,31 @@ void launch_sliced(const uint16_t* x, Map map, int columns, const int8_t* codes,
                reinterpret_cast<const __nv_bfloat16*>(x), map, reinterpret_cast<const uint8_t*>(codes), scales, ids, rows,
                partial, producers, columns);
 }
+#endif
 
 struct Groups {
     int producer, merge, secondary;
 };
 // ninfer's split: up to 24 columns on the sliced producers (128 rows each), more on the tensor-core tiles (64 rows)
 constexpr int kSlicedMaxColumns = 24;
+#if BASALT_CUDA_CC >= 80
 bool sliced(int64_t rows, int columns) { return columns <= kSlicedMaxColumns && rows % kSlicedRows == 0; }
+#endif
 Groups groups_for(int64_t rows, int columns) {
     Groups g;
+#if BASALT_CUDA_CC >= 80
     const int per = sliced(rows, columns) ? kSlicedRows : kRowsPerProducer;
+#else
+    (void) columns;
+    const int per = kRowsPerProducer;
+#endif
     g.producer = (int) ((rows + per - 1) / per);
     g.merge = (g.producer + kMergeFanIn - 1) / kMergeFanIn;
     g.secondary = g.merge > kMergeFanIn ? (g.merge + kMergeFanIn - 1) / kMergeFanIn : 0;
     return g;
 }
 
+#if BASALT_CUDA_CC >= 80
 template <int TileColumns, int kBlockK>
 void launch_mma(const uint16_t* x, Map map, int columns, const int8_t* codes, const float* scales, const int32_t* ids,
                 int rows, uint64_t* partial, int producers, cudaStream_t s) {
@@ -543,6 +593,7 @@ void launch_mma(const uint16_t* x, Map map, int columns, const int8_t* codes, co
         reinterpret_cast<const __nv_bfloat16*>(x), map, reinterpret_cast<const uint8_t*>(codes), scales, ids, rows, partial,
         producers, columns);
 }
+#endif
 
 }  // namespace
 
@@ -562,6 +613,7 @@ void run(const uint16_t* x, int columns, int block, int per, const int8_t* codes
         uint64_t* merged = partial + (size_t) g.producer * n * kTop;
         uint64_t* secondary = merged + (size_t) g.merge * n * kTop;
         const Map map{first, block, per};
+#if BASALT_CUDA_CC >= 80
         if (sliced(rows, n)) {
             if (n <= 8) launch_sliced<8>(x, map, n, codes, row_scales, row_ids, (int) rows, partial, g.producer, s);
             else if (n <= 16) launch_sliced<16>(x, map, n, codes, row_scales, row_ids, (int) rows, partial, g.producer, s);
@@ -571,6 +623,10 @@ void run(const uint16_t* x, int columns, int block, int per, const int8_t* codes
         else if (n <= 96) launch_mma<96, 64>(x, map, n, codes, row_scales, row_ids, (int) rows, partial, g.producer, s);
         else if (n <= 112) launch_mma<112, 64>(x, map, n, codes, row_scales, row_ids, (int) rows, partial, g.producer, s);
         else launch_mma<128, 64>(x, map, n, codes, row_scales, row_ids, (int) rows, partial, g.producer, s);
+#else
+        topk_scalar_kernel<<<dim3((unsigned) g.producer, (unsigned) n), kScalarWarps * 32, 0, s>>>(
+            x, map, codes, row_scales, row_ids, (int) rows, partial, g.producer);
+#endif
         const uint64_t* final_input = partial;
         int final_groups = g.producer;
         if (g.producer > kMergeFanIn) {

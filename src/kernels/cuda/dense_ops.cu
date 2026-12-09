@@ -1,4 +1,5 @@
 // src/kernels/cuda/dense_ops.cu - see include/basalt/kernels/dense_ops.hpp.
+#include "basalt/core/cuda_cc.hpp"
 #include "basalt/kernels/dense_ops.hpp"
 #include "basalt/kernels/gqa_attn.hpp"
 #include "basalt/kernels/kv_cells.cuh"
@@ -137,6 +138,7 @@ __global__ void swiglu_clamped_kernel(const float* g, const float* u, float limi
     h[i] = gv / (1.0f + expf(-gv)) * uv;
 }
 
+#if BASALT_CUDA_CC >= 80
 // y[t][n] = sum_k x[t][k] w[n][k], x fp32, w BF16, on tf32 tensor cores (mma m16n8k8): a warp per 16 rows x 48 outputs.
 // x is split into two tf32 terms (hi + lo: about fp32's precision; BF16 weights are exact in tf32), fp32 accumulation.  In each 8-value step thread c's k-slots c and
 // c + 4 take values 2c and 2c + 1, so its loads are contiguous pairs (the sum is the same dot product).
@@ -338,6 +340,22 @@ f32_rows_dot_cpasync_kernel(const float* __restrict__ x, const float* __restrict
     }
 }
 
+#else
+__global__ void bf16_rows_dot_scalar_kernel(const float* x, const uint16_t* w, float* y, int64_t T, int64_t N, int64_t K) {
+    const int64_t i = (int64_t) blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
+    if (i >= T * N) return;
+    const int64_t t = i / N, n = i % N;
+    const int lane = threadIdx.x & 31;
+    float sum = 0.0f;
+    for (int64_t k = lane; k < K; k += 32) {
+        const float wk = __uint_as_float((uint32_t) w[n * K + k] << 16);
+        sum = fmaf(x[t * K + k], wk, sum);
+    }
+    sum = warp_sum(sum);
+    if (lane == 0) y[t * N + n] = sum;
+}
+#endif
+
 constexpr int FD_T = 32, FD_N = 64, FD_K = 16;
 __global__ void __launch_bounds__(128) f32_rows_dot_kernel(const float* __restrict__ x, const float* __restrict__ w,
                                                            float* __restrict__ y, int64_t T, int64_t N, int64_t K) {
@@ -396,7 +414,9 @@ __global__ void __launch_bounds__(128) f32_rows_dot_kernel(const float* __restri
 // Adapted from Infernix (Ian Ranson and contributors), Apache-2.0: see THIRD_PARTY_LICENSES - its
 // bf16_gdn_gating_proj_gemm_mma fuses the same gating into the a/b projection's epilogue over a split K.
 constexpr int GP_AHEAD = 1;   // K / GP_S must be a multiple of 32 GP_AHEAD
-constexpr int GP_S = 8, GP_TT = 64;
+constexpr int GP_S = 8;
+#if BASALT_CUDA_CC >= 90
+constexpr int GP_TT = 64;
 // In: FP32 x (two BF16 terms) or BF16 x (exact: one term); GP_HV the value heads (48 or 32)
 template <class In, int GP_HV>
 __global__ void __cluster_dims__(1, 1, GP_S) __launch_bounds__(128)
@@ -505,12 +525,37 @@ __global__ void __cluster_dims__(1, 1, GP_S) __launch_bounds__(128)
     }
     cluster.sync();   // no block leaves while another still reads its partial sums
 }
+#endif
 
 // Block (row t, head j): j < n_head a query head, else a key/value head; one thread per head dim.
 __device__ __forceinline__ float ldf(const float* p) { return *p; }
 __device__ __forceinline__ float ldf(const __nv_bfloat16* p) { return __bfloat162float(*p); }
 __device__ __forceinline__ void stf(float* p, float v) { *p = v; }
 __device__ __forceinline__ void stf(__nv_bfloat16* p, float v) { *p = __float2bfloat16_rn(v); }
+
+#if BASALT_CUDA_CC < 90
+template <typename In>
+__global__ void gdn_gating_proj_scalar_kernel(const In* x, const uint16_t* w, const float* dt, const float* ssm_a,
+                                              float* gate, float* beta, int64_t T, int64_t HV, int64_t K) {
+    const int64_t i = (int64_t) blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
+    if (i >= T * HV) return;
+    const int64_t t = i / HV, h = i % HV;
+    const int lane = threadIdx.x & 31;
+    float a = 0.0f, b = 0.0f;
+    for (int64_t k = lane; k < K; k += 32) {
+        const float v = ldf(x + t * K + k);
+        a = fmaf(v, __uint_as_float((uint32_t) w[h * K + k] << 16), a);
+        b = fmaf(v, __uint_as_float((uint32_t) w[(HV + h) * K + k] << 16), b);
+    }
+    a = warp_sum(a);
+    b = warp_sum(b);
+    if (lane == 0) {
+        const float v = a + dt[h];
+        gate[i] = (v > 20.0f ? v : log1pf(__expf(v))) * ssm_a[h];
+        beta[i] = 1.0f / (1.0f + __expf(-b));
+    }
+}
+#endif
 // no segment table: the call's rows are one window's
 struct NoPrepSegs {};
 // device-resident segment table: shared metadata plus this layer's KV pointers at stride `kv_stride`
@@ -1014,8 +1059,9 @@ void swiglu_clamped(const float* g, const float* u, float limit, float* h, int64
 }
 
 void bf16_rows_dot(const float* x, const uint16_t* w, float* y, int64_t T, int64_t N, int64_t K, void* stream, bool tiles) {
-    if (T <= 0) return;
+    if (T <= 0 || N <= 0) return;
     if (K % 8 != 0) { basalt::log::error("basalt", "bf16_rows_dot: K %lld", (long long) K); std::exit(1); }
+#if BASALT_CUDA_CC >= 80
     if (tiles && N <= 64 && K >= 1024 && K % RT_KC == 0) {   // few outputs over a long K: a warp per 8 outputs, x staged once
         bf16_rows_dot_tiles_kernel<<<dim3((unsigned) ((T + RD_T - 1) / RD_T), (unsigned) ((N + 8 * RT_W - 1) / (8 * RT_W))), 32 * RT_W, 0,
                                      (cudaStream_t) stream>>>(x, w, y, T, N, K);
@@ -1024,12 +1070,18 @@ void bf16_rows_dot(const float* x, const uint16_t* w, float* y, int64_t T, int64
     }
     bf16_rows_dot_kernel<<<dim3((unsigned) ((T + RD_T - 1) / RD_T), (unsigned) ((N + RD_N - 1) / RD_N)), 32, 0,
                            (cudaStream_t) stream>>>(x, w, y, T, N, K);
+#else
+    (void) tiles;
+    constexpr int warps = 4;
+    bf16_rows_dot_scalar_kernel<<<blocks_for(T * N, warps), warps * 32, 0, (cudaStream_t) stream>>>(x, w, y, T, N, K);
+#endif
     check("bf16_rows_dot");
 }
 
 void f32_rows_dot(const float* x, const float* w, float* y, int64_t T, int64_t N, int64_t K, void* stream) {
     if (T <= 0) return;
     if (K % FD_K != 0) { basalt::log::error("basalt", "f32_rows_dot: K %lld", (long long) K); std::exit(1); }
+#if BASALT_CUDA_CC >= 80
     if (K % 32 == 0 && (((uintptr_t) x | (uintptr_t) w) & 15) == 0) {
         if (T < 1024) {
             f32_rows_dot_cpasync_kernel<16, 32, 32, 3, 8, 8, 6>
@@ -1041,37 +1093,41 @@ void f32_rows_dot(const float* x, const float* w, float* y, int64_t T, int64_t N
             f32_rows_dot_cpasync_kernel<48, 64, 16, 4, 8, 16, 3>
                 <<<dim3((unsigned) ((T + 47) / 48), (unsigned) ((N + 63) / 64)), 128, 0, (cudaStream_t) stream>>>(x, w, y, T, N, K);
         }
-    } else {
-        f32_rows_dot_kernel<<<dim3((unsigned) ((T + FD_T - 1) / FD_T), (unsigned) ((N + FD_N - 1) / FD_N)), 128, 0,
-                              (cudaStream_t) stream>>>(x, w, y, T, N, K);
+        check("f32_rows_dot");
+        return;
     }
+#endif
+    f32_rows_dot_kernel<<<dim3((unsigned) ((T + FD_T - 1) / FD_T), (unsigned) ((N + FD_N - 1) / FD_N)), 128, 0,
+                          (cudaStream_t) stream>>>(x, w, y, T, N, K);
     check("f32_rows_dot");
 }
 
-void gdn_gating_proj(const float* x, const uint16_t* w_ab, const float* dt, const float* ssm_a, float* gate, float* beta,
-                     int64_t T, int64_t HV, int64_t K, void* stream) {
+template <class In>
+static void launch_gdn_gating_proj(const In* x, const uint16_t* w_ab, const float* dt, const float* ssm_a, float* gate,
+                                   float* beta, int64_t T, int64_t HV, int64_t K, void* stream) {
     if (T <= 0) return;
     if ((HV != 48 && HV != 32) || K % (32 * GP_AHEAD * GP_S) != 0) {
         basalt::log::error("basalt", "gdn_gating_proj: HV %lld K %lld", (long long) HV, (long long) K);
         std::exit(1);
     }
+#if BASALT_CUDA_CC >= 90
     const dim3 grid((unsigned) ((T + GP_TT - 1) / GP_TT), 1, GP_S);
-    if (HV == 32) gdn_gating_proj_kernel<float, 32><<<grid, 128, 0, (cudaStream_t) stream>>>(x, w_ab, dt, ssm_a, gate, beta, T, K);
-    else gdn_gating_proj_kernel<float, 48><<<grid, 128, 0, (cudaStream_t) stream>>>(x, w_ab, dt, ssm_a, gate, beta, T, K);
+    if (HV == 32) gdn_gating_proj_kernel<In, 32><<<grid, 128, 0, (cudaStream_t) stream>>>(x, w_ab, dt, ssm_a, gate, beta, T, K);
+    else gdn_gating_proj_kernel<In, 48><<<grid, 128, 0, (cudaStream_t) stream>>>(x, w_ab, dt, ssm_a, gate, beta, T, K);
+#else
+    constexpr int warps = 4;
+    gdn_gating_proj_scalar_kernel<<<blocks_for(T * HV, warps), warps * 32, 0, (cudaStream_t) stream>>>(
+        x, w_ab, dt, ssm_a, gate, beta, T, HV, K);
+#endif
     check("gdn_gating_proj");
+}
+void gdn_gating_proj(const float* x, const uint16_t* w_ab, const float* dt, const float* ssm_a, float* gate, float* beta,
+                     int64_t T, int64_t HV, int64_t K, void* stream) {
+    launch_gdn_gating_proj(x, w_ab, dt, ssm_a, gate, beta, T, HV, K, stream);
 }
 void gdn_gating_proj(const uint16_t* x, const uint16_t* w_ab, const float* dt, const float* ssm_a, float* gate, float* beta,
                      int64_t T, int64_t HV, int64_t K, void* stream) {
-    if (T <= 0) return;
-    if ((HV != 48 && HV != 32) || K % (32 * GP_AHEAD * GP_S) != 0) {
-        basalt::log::error("basalt", "gdn_gating_proj: HV %lld K %lld", (long long) HV, (long long) K);
-        std::exit(1);
-    }
-    const dim3 grid((unsigned) ((T + GP_TT - 1) / GP_TT), 1, GP_S);
-    const auto* xb = reinterpret_cast<const __nv_bfloat16*>(x);
-    if (HV == 32) gdn_gating_proj_kernel<__nv_bfloat16, 32><<<grid, 128, 0, (cudaStream_t) stream>>>(xb, w_ab, dt, ssm_a, gate, beta, T, K);
-    else gdn_gating_proj_kernel<__nv_bfloat16, 48><<<grid, 128, 0, (cudaStream_t) stream>>>(xb, w_ab, dt, ssm_a, gate, beta, T, K);
-    check("gdn_gating_proj");
+    launch_gdn_gating_proj(reinterpret_cast<const __nv_bfloat16*>(x), w_ab, dt, ssm_a, gate, beta, T, HV, K, stream);
 }
 
 namespace {
@@ -1146,6 +1202,19 @@ void attn_qk_prepare_segs(const float* q_full, const float* k, const float* v, c
         basalt::log::error("basalt", "attn_qk_prepare_segs: invalid arguments");
         std::exit(1);
     }
+#if BASALT_CUDA_CC < 70
+    // The full host segment table exceeds the kernel parameter limit.
+    const int qs = gated ? 2 * hd : hd;
+    for (int s = 0; s < segs.n; ++s) {
+        const int64_t first = segs.row0[s];
+        const int64_t rows = segs.row0[s + 1] - first;
+        if (rows <= 0) continue;
+        attn_qk_prepare(q_full + first * n_head * qs, k + first * n_kv * hd, v + first * n_kv * hd, q_norm, k_norm,
+                        eps, rope, pos + first, rows, n_head, n_kv, q_out + first * n_head * hd,
+                        static_cast<uint16_t*>(segs.kc[s]), static_cast<uint16_t*>(segs.vc[s]), segs.cell_host[s], stream,
+                        hd, gated, cap, segs.cell0[s], segs.q8[s], segs.far_kv[s]);
+    }
+#else
     const dim3 grid((unsigned) segs.row0[segs.n], (unsigned) (n_head + n_kv));
     const RopeSpec r = rope_tables(rope);
     const int qs = gated ? 2 * hd : hd;
@@ -1158,6 +1227,7 @@ void attn_qk_prepare_segs(const float* q_full, const float* k, const float* v, c
                    q_norm, k_norm, eps, r, pos, n_head, n_kv, q_out, (__half*) nullptr, (__half*) nullptr, (int64_t) 0, qs, cap,
                    (const int32_t*) nullptr, KvInt8{}, KvFar{}, segs);
     check("attn_qk_prepare_segs");
+#endif
 }
 
 void attn_qk_prepare_bf16(const uint16_t* q_full, const uint16_t* k, const uint16_t* v, const float* q_norm, const float* k_norm,

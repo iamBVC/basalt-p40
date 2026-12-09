@@ -32,21 +32,31 @@ __device__ __forceinline__ void pk_tmin(unsigned long long* t, int slot) { atomi
 __device__ __forceinline__ void pk_tmax(unsigned long long* t, int slot) { atomicMax(t + slot, pk_now()); }
 
 __device__ __forceinline__ unsigned int ld_acquire_gpu(const unsigned int* p) {
-    unsigned int v;
-    asm volatile("ld.acquire.gpu.global.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
-    return v;
+    return dm_ld_acquire(p);
 }
 __device__ __forceinline__ void st_release_gpu(unsigned int* p, unsigned int v) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
     asm volatile("st.release.gpu.global.u32 [%0], %1;" ::"l"(p), "r"(v) : "memory");
+#else
+    cuda::atomic_ref<unsigned, cuda::thread_scope_device>(*p).store(v, cuda::memory_order_release);
+#endif
 }
 __device__ __forceinline__ void red_release_add_gpu(unsigned int* p, unsigned int v) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
     asm volatile("red.release.gpu.global.add.u32 [%0], %1;" ::"l"(p), "r"(v) : "memory");
+#else
+    cuda::atomic_ref<unsigned, cuda::thread_scope_device>(*p).fetch_add(v, cuda::memory_order_release);
+#endif
 }
 
 __device__ __forceinline__ unsigned int pk_arrive(unsigned int* p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
     unsigned int v;
     asm volatile("atom.acq_rel.gpu.global.add.u32 %0, [%1], 1;" : "=r"(v) : "l"(p) : "memory");
     return v;
+#else
+    return cuda::atomic_ref<unsigned, cuda::thread_scope_device>(*p).fetch_add(1, cuda::memory_order_acq_rel);
+#endif
 }
 
 // every block builds the window's grouping from the ids (dm_glue_gu_kernel's plan for the VRAM tier)
@@ -161,7 +171,7 @@ __global__ void __launch_bounds__(256, 2) pk_moe_kernel(PkMoeArgs a, NativeExper
         if (tr) tw0 = pk_now();
         if (g != g_staged) {
             if (tid == 0)
-                while (ld_acquire_gpu(done + g) < (unsigned) nx) __nanosleep(20);
+                while (ld_acquire_gpu(done + g) < (unsigned) nx) spin_pause(20);
             __syncthreads();
             dm_swiglu_q8(gate, up, e0, e1, (int) L.n_ff, sm.hq, tid);
             g_staged = g;
@@ -198,7 +208,7 @@ __global__ void __launch_bounds__(256, 2) pk_moe_kernel(PkMoeArgs a, NativeExper
         if (sm.last) {   // every group's rows of this span are in: the combine
             if (a.shared_flag && a.shared) {
                 if (tid == 0)
-                    while (ld_acquire_gpu(a.sync + kPkSyncShared) == 0u) __nanosleep(32);
+                    while (ld_acquire_gpu(a.sync + kPkSyncShared) == 0u) spin_pause(32);
                 __syncthreads();
             }
             if (tr) pk_tmax(tr, PK_T_SHARED_SEEN);

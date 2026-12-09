@@ -2,13 +2,19 @@
 #include "vision_kernels.cuh"
 
 #include <cstdint>
+#include <math_constants.h>
 
 namespace basalt::vision {
 
 namespace {
 
 constexpr int E = 1152, H = 16, D = 72, DP = 80;   // the 1152-wide towers: 16 heads of 72, padded to 80
+constexpr int kAttentionThreads = 128;
+#if BASALT_CUDA_CC == 61
+constexpr int BQ = kAttentionThreads / 32;
+#else
 constexpr int BQ = 64, BK = 64;
+#endif
 
 __device__ __forceinline__ float gelu_tanh(float x) {
     return 0.5f * x * (1.0f + tanhf(0.79788456080286535587989211986876f * x * (1.0f + 0.044715f * x * x)));
@@ -115,6 +121,59 @@ __global__ void qkv_epilogue_k(const float* g, const float* bias, const float* r
     }
 }
 
+#if BASALT_CUDA_CC == 61
+// Each warp streams all keys for one query and keeps the FP32 online softmax and value sum in registers.
+template <int HD, int HDP>
+__global__ void __launch_bounds__(kAttentionThreads) attention_k(const __half* __restrict__ q, const __half* __restrict__ k,
+                                                                 const __half* __restrict__ v, __nv_bfloat16* __restrict__ out,
+                                                                 int n, int q_begin, int q_end, float scale_log2) {
+    constexpr int kValues = (HD + 31) / 32;
+    const int row = blockIdx.x * BQ + threadIdx.x / 32;
+    const int token = q_begin + row;
+    if (token >= q_end) return;
+    const int head = blockIdx.y, lane = threadIdx.x % 32;
+    const size_t base = (size_t) head * n * HDP;
+    const __half* query = q + base + (size_t) token * HDP;
+    float qv[kValues] = {}, acc[kValues] = {};
+#pragma unroll
+    for (int i = 0; i < kValues; ++i) {
+        const int d = i * 32 + lane;
+        if (d < HD) qv[i] = __half2float(query[d]);
+    }
+
+    float peak = -CUDART_INF_F, sum = 0.0f;
+    for (int key = 0; key < n; ++key) {
+        const size_t offset = base + (size_t) key * HDP;
+        float score = 0.0f;
+#pragma unroll
+        for (int i = 0; i < kValues; ++i) {
+            const int d = i * 32 + lane;
+            if (d < HD) score = fmaf(qv[i], __half2float(k[offset + d]), score);
+        }
+#pragma unroll
+        for (int d = 16; d > 0; d >>= 1) score += __shfl_xor_sync(0xffffffffu, score, d);
+        score *= scale_log2;
+        const float next_peak = fmaxf(peak, score);
+        const float prev_weight = exp2f(peak - next_peak);
+        const float weight = exp2f(score - next_peak);
+        sum = fmaf(sum, prev_weight, weight);
+#pragma unroll
+        for (int i = 0; i < kValues; ++i) {
+            const int d = i * 32 + lane;
+            if (d < HD) acc[i] = fmaf(weight, __half2float(v[offset + d]), acc[i] * prev_weight);
+        }
+        peak = next_peak;
+    }
+
+    __nv_bfloat16* dst = out + ((size_t) row * H + head) * HD;
+    const float inv = 1.0f / sum;
+#pragma unroll
+    for (int i = 0; i < kValues; ++i) {
+        const int d = i * 32 + lane;
+        if (d < HD) dst[d] = __float2bfloat16_rn(acc[i] * inv);
+    }
+}
+#else
 __device__ __forceinline__ void mma16816(float* c, const uint32_t* a, uint32_t b0, uint32_t b1) {
     asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
                  : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
@@ -129,7 +188,7 @@ __device__ __forceinline__ uint32_t pack_half2(float lo, float hi) {
 // Flash attention, one head and 64 queries a block (4 warps, 16 query rows each), the queries [q_begin, q_end) over all n
 // keys.  QK^T over the HDP (zero-padded) columns in HDP / 16 k-steps; P.V over the HD real columns in HD / 8 n-tiles.
 template <int HD, int HDP>
-__global__ void __launch_bounds__(128) attention_k(const __half* __restrict__ Q, const __half* __restrict__ K,
+__global__ void __launch_bounds__(kAttentionThreads) attention_k(const __half* __restrict__ Q, const __half* __restrict__ K,
                                                     const __half* __restrict__ V, __nv_bfloat16* __restrict__ O, int n,
                                                     int q_begin, int q_end, float scale_log2) {
     constexpr int DS = HDP + 8;              // shared-memory row stride (halves), conflict-free
@@ -246,6 +305,7 @@ __global__ void __launch_bounds__(128) attention_k(const __half* __restrict__ Q,
         if (rb < q_end) *reinterpret_cast<__nv_bfloat162*>(&O[(size_t) (rb - q_begin) * OW + col]) = __floats2bfloat162_rn(o[dt][2] * i1, o[dt][3] * i1);
     }
 }
+#endif
 
 __global__ void bias_residual_k(float* x, const float* g, const float* bias, size_t total, int cols) {
     const size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
@@ -585,8 +645,8 @@ void launch_qkv_epilogue(const float* g, const float* bias, const float* rope, _
 void launch_attention(const __half* q, const __half* k, const __half* v, __nv_bfloat16* out, int n, int q_begin, int q_end,
                       int head_dim, float scale_log2, cudaStream_t s) {
     const dim3 grid(blocks((size_t) (q_end - q_begin), BQ), H);
-    if (head_dim == 64) attention_k<64, 64><<<grid, 128, 0, s>>>(q, k, v, out, n, q_begin, q_end, scale_log2);
-    else attention_k<D, DP><<<grid, 128, 0, s>>>(q, k, v, out, n, q_begin, q_end, scale_log2);
+    if (head_dim == 64) attention_k<64, 64><<<grid, kAttentionThreads, 0, s>>>(q, k, v, out, n, q_begin, q_end, scale_log2);
+    else attention_k<D, DP><<<grid, kAttentionThreads, 0, s>>>(q, k, v, out, n, q_begin, q_end, scale_log2);
 }
 void launch_bias_residual(float* x, const float* g, const float* bias, int n, int cols, cudaStream_t s) {
     bias_residual_k<<<blocks((size_t) n * cols, 256), 256, 0, s>>>(x, g, bias, (size_t) n * cols, cols);

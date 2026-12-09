@@ -17,6 +17,7 @@
 // ends), the consumers write their rounded values into the tile and TMA stores write it out, so no thread waits on a
 // load or a store of its own; the tile's token scales are copied into shared memory at the block's start for the same
 // reason.  FP32 outputs go straight from the accumulators.
+#include "basalt/core/cuda_cc.hpp"
 #include "basalt/prefill/fp8_gemm.hpp"
 
 #include <cuda.h>
@@ -34,6 +35,8 @@
 namespace basalt::prefill::fp8 {
 namespace {
 
+constexpr int MAX_SEG = 3;
+#if BASALT_CUDA_CC >= 100
 constexpr int BT = 128, BR = 256, BK = 128, ST = 2;     // tokens, weight rows, K per stage, stages
 constexpr int WT = 2, WR = 4;                           // consumer warps over tokens, rows
 constexpr int NCONS = WT * WR * 32, NT = NCONS + 32;    // consumer threads; plus the producer warp
@@ -47,7 +50,7 @@ constexpr int FETCH_STAGES = 6;                         // stages before the K l
 static_assert(OUT_BYTES <= W_BYTES && WROW == SLAB_ROWS && MR == 8, "a warp's rows are one slab, its fragments the slab's 16-byte pieces");
 // the stages, the barriers (full and empty per stage, the output tile's two), the tile's token scales
 constexpr int SMEM = ACT_BYTES + W_BYTES + (2 * ST + 2) * 8 + BT * 4;
-constexpr int MAX_SEG = 3;
+#endif
 
 void ck(const char* what) {
     const cudaError_t e = cudaGetLastError();
@@ -57,6 +60,7 @@ void ck(const char* what) {
     }
 }
 
+#if BASALT_CUDA_CC >= 100
 // A tensor map as a kernel argument: the descriptor type is aligned more strictly than the hardware needs on newer
 // toolkits, and a by-value argument with that alignment is not representable on every host compiler (MSVC), so the
 // argument carries the bytes at the 64-byte boundary the hardware requires and the kernel reads them as a descriptor.
@@ -337,6 +341,36 @@ __global__ void __launch_bounds__(NT, 1) gemm_kernel(const __grid_constant__ Arg
     }
 }
 
+#else
+constexpr int kProjectionWarps = 4;
+__device__ __forceinline__ float fp8_value(uint8_t v) {
+    return __half2float(__half(__nv_cvt_fp8_to_halfraw(v, __NV_E4M3)));
+}
+
+__global__ void scalar_gemm(Segment s, const uint8_t* a, const float* scales, int64_t rows, int64_t cols, Epilogue epi) {
+    const int64_t i = (int64_t) blockIdx.x * kProjectionWarps + threadIdx.x / 32;
+    if (i >= rows * s.rows) return;
+    const int64_t t = i / s.rows, r = i % s.rows;
+    const uint8_t* x = a + t * cols;
+    const uint8_t* w = s.w + r * cols;
+    const int lane = threadIdx.x & 31;
+    float acc = 0.0f;
+    for (int64_t k = lane; k < cols; k += 32) acc = fmaf(fp8_value(x[k]), fp8_value(w[k]), acc);
+    for (int d = 16; d > 0; d >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, d);
+    if (lane != 0) return;
+    const float value = __fmul_rn(__fmul_rn(acc, scales[t]), s.w_scale ? *s.w_scale : 1.0f);
+    const int64_t o = t * s.ld_dst + r;
+    if (epi == Epilogue::StoreBf16 || epi == Epilogue::AddBf16) {
+        auto* dst = static_cast<__nv_bfloat16*>(s.dst) + o;
+        const float v = epi == Epilogue::AddBf16 ? __fadd_rn(__bfloat162float(*dst), value) : value;
+        *dst = __float2bfloat16_rn(v);
+    } else {
+        auto* dst = static_cast<float*>(s.dst) + o;
+        *dst = epi == Epilogue::Add ? __fadd_rn(*dst, value) : value;
+    }
+}
+#endif
+
 size_t scale_off(int64_t rows, int64_t cols) { return ((size_t) rows * (size_t) cols + 15) & ~(size_t) 15; }
 
 // One block per row: amax over the row, then E4M3 codes of x * 448 / amax (saturating, round to nearest even).
@@ -460,6 +494,7 @@ void rms_norm_quantize(const uint16_t* x, const float* w, float eps, int64_t row
     ck("quantize");
 }
 
+#if BASALT_CUDA_CC >= 100
 namespace {
 using EncodeFn = CUresult (*)(CUtensorMap*, CUtensorMapDataType, cuuint32_t, void*, const cuuint64_t*, const cuuint64_t*,
                               const cuuint32_t*, const cuuint32_t*, CUtensorMapInterleave, CUtensorMapSwizzle,
@@ -506,6 +541,7 @@ void tmap_out(TmaDesc* out, void* dst, int64_t rows, int64_t tokens, int64_t ld)
     std::memcpy(out, &m, sizeof m);
 }
 }  // namespace
+#endif
 
 void gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* act, int64_t rows, Epilogue epi, void* stream) {
     if (rows <= 0 || nseg < 1) return;
@@ -513,6 +549,17 @@ void gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* ac
         basalt::log::error("basalt", "prefill fp8: %d segments of %lld columns", nseg, (long long) w_cols);
         std::exit(1);
     }
+    const bool bf16 = epi == Epilogue::StoreBf16 || epi == Epilogue::AddBf16;
+    for (int i = 0; i < nseg; ++i) {
+        const Segment& s = seg[i];
+        if (s.rows <= 0 || s.rows % 128 != 0 || ((uintptr_t) s.w & 15) != 0 || ((uintptr_t) s.dst & (bf16 ? 15 : 7)) != 0 ||
+            s.ld_dst % (bf16 ? 8 : 2) != 0 || s.ld_dst < s.rows) {
+            basalt::log::error("basalt", "prefill fp8: segment %d: [%lld x %lld] matrix, ld %lld", i, (long long) s.rows,
+                               (long long) w_cols, (long long) s.ld_dst);
+            std::exit(1);
+        }
+    }
+#if BASALT_CUDA_CC >= 100
     static std::atomic<bool> raised[64];   // the shared-memory opt-in is per device
     int dev = 0;
     cudaGetDevice(&dev);
@@ -525,19 +572,11 @@ void gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* ac
         }
         raised[dev].store(true, std::memory_order_release);
     }
-    const bool bf16 = epi == Epilogue::StoreBf16 || epi == Epilogue::AddBf16;
     Args p{};
     tmap(&p.tm[0], act, rows, w_cols, BT);
     int tiles = 0;
     for (int i = 0; i < nseg; ++i) {
         const Segment& s = seg[i];
-        // BF16 rows are written by tensor stores: 16-byte aligned, a multiple of 16 bytes apart
-        if (s.rows <= 0 || s.rows % 128 != 0 || ((uintptr_t) s.w & 15) != 0 || ((uintptr_t) s.dst & (bf16 ? 15 : 7)) != 0 ||
-            s.ld_dst % (bf16 ? 8 : 2) != 0 || s.ld_dst < s.rows) {
-            basalt::log::error("basalt", "prefill fp8: segment %d: [%lld x %lld] matrix, ld %lld", i, (long long) s.rows,
-                               (long long) w_cols, (long long) s.ld_dst);
-            std::exit(1);
-        }
         tmap(&p.tm[1 + i], s.w, s.rows, w_cols, BR);
         if (bf16) tmap_out(&p.tm_out[i], s.dst, s.rows, rows, s.ld_dst);
         p.seg[i] = {s.w_scale, s.dst, s.ld_dst, (int) s.rows, tiles};
@@ -553,6 +592,14 @@ void gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* ac
         gemm_kernel<true><<<(unsigned) (tiles * p.tok_tiles), NT, SMEM, (cudaStream_t) stream>>>(p);
     else
         gemm_kernel<false><<<(unsigned) (tiles * p.tok_tiles), NT, SMEM, (cudaStream_t) stream>>>(p);
+#else
+    const auto* codes = static_cast<const uint8_t*>(act);
+    const auto* scales = reinterpret_cast<const float*>(codes + scale_off(rows, w_cols));
+    for (int i = 0; i < nseg; ++i) {
+        const auto blocks = (unsigned) ((rows * seg[i].rows + kProjectionWarps - 1) / kProjectionWarps);
+        scalar_gemm<<<blocks, 32 * kProjectionWarps, 0, (cudaStream_t) stream>>>(seg[i], codes, scales, rows, w_cols, epi);
+    }
+#endif
     ck("gemm");
 }
 

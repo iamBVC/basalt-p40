@@ -23,6 +23,7 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 
+#include "basalt/core/cuda_cc.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/bf16_bits.hpp"
 #include "basalt/kernels/bf16_gemv.hpp"
@@ -2751,10 +2752,14 @@ struct I8Mats {
     int end[3];   // a matrix's last block + 1, cumulative
 };
 __device__ __forceinline__ uint4 i8_stream16(const void* p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
     uint4 v;
     asm volatile("ld.global.nc.L1::no_allocate.v4.u32 {%0,%1,%2,%3}, [%4];"
                  : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p));
     return v;
+#else
+    return __ldg(static_cast<const uint4*>(p));
+#endif
 }
 // SW: the input is silu(gate) * up, quantized by each block into its shared memory after the grid dependency wait
 // with native_swiglu_quantize_q8_1_kernel's arithmetic (a warp a block), so its q8_1 has that kernel's bits
@@ -2877,6 +2882,20 @@ int sm_count() {
 void launch_q8p_chain(Q8Planes w, const int* row0, const int* n_out, const Q81Block* const* x, float* const* y, int n_seg, int n_in,
                       int ncols, cudaStream_t s, float softcap) {
     if (n_in % 256 != 0) throw std::invalid_argument("native MMVQ: Q8_0 planes need K a multiple of 256");
+    if (core::kCudaCC < 80 && ncols > 3) {
+        const int nb = n_in / 32;
+        for (int col = 0; col < ncols; col += 3) {
+            const Q81Block* xs[3];
+            float* ys[3];
+            for (int i = 0; i < n_seg; ++i) {
+                xs[i] = x[i] + (size_t) col * nb;
+                ys[i] = y[i] + (size_t) col * n_out[i];
+            }
+            const int live = ncols - col < 3 ? ncols - col : 3;
+            launch_q8p_chain(w, row0, n_out, xs, ys, n_seg, n_in, live, s, softcap);
+        }
+        return;
+    }
     // shape: 0 = 128 x 64, 1 = 64 x 64, 2 = 64 x 32, 3 = 32 x 64 (rows x columns)
     int shape = 3;
     if (ncols > 16) {

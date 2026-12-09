@@ -2,9 +2,30 @@
 // matrices (window_gemm.cuh).
 // Adapted from Infernix (Ian Ranson and contributors), Apache-2.0: see THIRD_PARTY_LICENSES.
 #include "window_gemm_kernels.hpp"
+#if BASALT_CUDA_CC == 61
+#include "window_gemm_simt.cuh"
+#else
 #include "window_gemm_sliced.cuh"
+#endif
 
 namespace basalt::kernels::wgemm::detail {
+#if BASALT_CUDA_CC == 61
+const Kernel& f8(int kw, int) {
+    static const Kernel k[]{make_simt_kernel<Format::F8, 128>(), make_simt_kernel<Format::F8, 256>(),
+                            make_simt_kernel<Format::F8, 512>()};
+    return k[kw > 4 ? 2 : kw > 2 ? 1 : 0];
+}
+
+const Kernel& bf16(int) {
+    static const Kernel k = make_simt_kernel<Format::Bf16, 128>();
+    return k;
+}
+
+const Kernel& q8(int) {
+    static const Kernel k = make_simt_kernel<Format::Q8, 128>();
+    return k;
+}
+#else
 namespace {
 constexpr int RS = 64, CH = 128, ST = 4, MW = 1;
 }
@@ -42,5 +63,6 @@ const Kernel& q8(int nt) {
                         k4 = make_kernel<Q, RS, 1, CH, ST, 2, MW, 2>(), k8 = make_kernel<Q, RS, 1, CH, ST, 4, MW, 2>();
     return nt > 4 ? k8 : nt > 2 ? k4 : nt > 1 ? k2 : k1;
 }
+#endif
 
 }  // namespace basalt::kernels::wgemm::detail

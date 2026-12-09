@@ -153,6 +153,7 @@ __global__ void __launch_bounds__(kRowsPerCta * 32) dense_sk_kernel(const uint8_
 // chain's 128-byte piece of K (four blocks) for the rows and the tokens in shared memory (cp.async, kStages deep), and
 // each block is one m16n8k32 per fragment.  The dot leaves the MMA biased by 1.5 * 2^23 (its accumulator input), so the
 // float it is in is one subtraction away and exact (|dot| <= 32 * 127 * 127 < 2^22).
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
 __device__ __forceinline__ void mma_s8(int (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
     asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
                  : "+r"(c[0]), "+r"(c[1]), "+r"(c[2]), "+r"(c[3])
@@ -354,6 +355,7 @@ void launch_mma(int ncols, const void* w0, float* y0, int n0, const void* w1, fl
     launch_pdl(dense_sk_mma_kernel<CH, BM, BN, WM, WN, ST>, dim3((unsigned) ((n0 + n1) / BM), (unsigned) ((ncols + BN - 1) / BN)),
                dim3(32 * WM * WN), (size_t) bytes, s, (const uint8_t*) w0, y0, n0, (const uint8_t*) w1, y1, n1, (const uint8_t*) x, ncols);
 }
+#endif
 
 template <int T, int CH>
 void launch_sk(int tiles, const void* w0, float* y0, int n0, const void* w1, float* y1, int n1, const void* x, cudaStream_t s) {
@@ -365,6 +367,7 @@ void launch_sk(int tiles, const void* w0, float* y0, int n0, const void* w1, flo
 template <int CH>
 void launch_ch(int ncols, const void* w0, float* y0, int n0, const void* w1, float* y1, int n1, const void* x, cudaStream_t s) {
     constexpr int NB = Chain<CH>::NB;
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
     // the tensor-core form past eight columns, the same bits; a projection of few rows keeps the tiles of eight up to 32
     // columns (its weights read in more CTAs).  The tile shapes are the fastest measured on the RTX 5090 at each width.
     const int rows = n0 + n1;
@@ -382,6 +385,7 @@ void launch_ch(int ncols, const void* w0, float* y0, int n0, const void* w1, flo
         }
         return;
     }
+#endif
     const int full = ncols / 8, rest = ncols % 8;
     if (full > 0) launch_sk<8, CH>(full, w0, y0, n0, w1, y1, n1, x, s);
     if (rest == 0) return;

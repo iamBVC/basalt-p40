@@ -1,6 +1,7 @@
 #include <vector>
 // src/models/qwen4exp/prefill/gemm.cu - see include/basalt/models/qwen4exp/prefill/gemm.hpp.
 #include "basalt/models/qwen4exp/prefill/gemm.hpp"
+#include "basalt/core/cuda_cc.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/kernels/dequant_bf16.hpp"
 #include "basalt/prefill/i8_gemm.hpp"
@@ -59,6 +60,7 @@ void note(cublasStatus_t s, const char* what) {
 // load inside the first prompt.  A block takes 64 tokens x 64 rows of W over the whole K in steps of 64 (cp.async, three
 // stages), each warp 32 tokens x 32 rows on m16n8k16 (FP32 accumulate); W rows past N and tokens past T read zeros.
 // The sum order depends on nothing but K, so every card gives the same bits.
+#if BASALT_CUDA_CC >= 80
 constexpr int TH_BM = 64, TH_BN = 64, TH_BK = 64, TH_ST = 3;
 constexpr int TH_SMEM = TH_ST * (TH_BM + TH_BN) * TH_BK * 2;
 __device__ __forceinline__ int th_at(int row, int ch) { return row * TH_BK + ((ch ^ (row & 7)) << 3); }
@@ -85,6 +87,7 @@ __device__ __forceinline__ void th_mma(float (&d)[4], const uint32_t (&a)[4], ui
                      : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
                      : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
 }
+#endif
 // up to three weight matrices over the same X in one launch: segment s covers x-tiles [tile0[s], tile0[s + 1])
 struct ThinSegs {
     const uint16_t* W[3];
@@ -93,6 +96,7 @@ struct ThinSegs {
     int64_t ldy[3];
     int n;
 };
+#if BASALT_CUDA_CC >= 80
 template <bool F16>
 __global__ void __launch_bounds__(128) thin_kernel(const uint16_t* __restrict__ X, const __grid_constant__ ThinSegs sg,
                                                    int T, int K, float beta) {
@@ -171,11 +175,38 @@ __global__ void __launch_bounds__(128) thin_kernel(const uint16_t* __restrict__ 
                 }
         }
 }
+#else
+constexpr int kThinWarps = 4;
+template <bool F16>
+__global__ void portable_product(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int N, int64_t K, int64_t ldy,
+                                  float beta) {
+    const int64_t idx = (int64_t) blockIdx.x * kThinWarps + threadIdx.x / 32;
+    if (idx >= T * N) return;
+    const int64_t t = idx / N, n = idx % N;
+    const int lane = threadIdx.x & 31;
+    float value = 0.0f;
+    for (int64_t k = lane; k < K; k += 32) {
+        const uint16_t x = X[t * K + k], w = W[n * K + k];
+        if constexpr (F16) value = fmaf(__half2float(__ushort_as_half(x)), __half2float(__ushort_as_half(w)), value);
+        else value = fmaf(__uint_as_float((uint32_t) x << 16), __uint_as_float((uint32_t) w << 16), value);
+    }
+    for (int d = 16; d > 0; d >>= 1) value += __shfl_xor_sync(0xffffffffu, value, d);
+    if (lane == 0) {
+        float* y = Y + t * ldy + n;
+        *y = beta == 0.0f ? value : fmaf(beta, *y, value);
+    }
+}
+#endif
 constexpr int64_t kThinMaxN = 256;
 // the thin kernel's operands: K a whole number of steps, 16-byte aligned rows
 bool thin_fits(const uint16_t* X, const uint16_t* W, int64_t N, int64_t K, float beta) {
+#if BASALT_CUDA_CC >= 80
     return N <= kThinMaxN && K % TH_BK == 0 && ((uintptr_t) X & 15) == 0 && ((uintptr_t) W & 15) == 0 &&
            (beta == 0.0f || beta == 1.0f);
+#else
+    (void) beta;
+    return X && W && N > 0 && K > 0;
+#endif
 }
 void thin_launch(bool f16, const uint16_t* X, ThinSegs& sg, int64_t T, int64_t K, float beta, cudaStream_t s);
 void thin(bool f16, const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy,
@@ -185,12 +216,21 @@ void thin(bool f16, const uint16_t* X, const uint16_t* W, float* Y, int64_t T, i
     thin_launch(f16, X, sg, T, K, beta, s);
 }
 void thin_launch(bool f16, const uint16_t* X, ThinSegs& sg, int64_t T, int64_t K, float beta, cudaStream_t s) {
+#if BASALT_CUDA_CC >= 80
     int tiles = 0;
     for (int i = 0; i < sg.n; ++i) { sg.tile0[i] = tiles; tiles += (sg.N[i] + TH_BN - 1) / TH_BN; }
     sg.tile0[sg.n] = tiles;
     const dim3 grid((unsigned) tiles, (unsigned) ((T + TH_BM - 1) / TH_BM));
     if (f16) thin_kernel<true><<<grid, 128, TH_SMEM, s>>>(X, sg, (int) T, (int) K, beta);
     else thin_kernel<false><<<grid, 128, TH_SMEM, s>>>(X, sg, (int) T, (int) K, beta);
+#else
+    if (T <= 0) return;
+    for (int i = 0; i < sg.n; ++i) {
+        const unsigned blocks = (unsigned) ((T * sg.N[i] + kThinWarps - 1) / kThinWarps);
+        if (f16) portable_product<true><<<blocks, 32 * kThinWarps, 0, s>>>(X, sg.W[i], sg.Y[i], T, sg.N[i], K, sg.ldy[i], beta);
+        else portable_product<false><<<blocks, 32 * kThinWarps, 0, s>>>(X, sg.W[i], sg.Y[i], T, sg.N[i], K, sg.ldy[i], beta);
+    }
+#endif
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
         basalt::log::error("basalt", "prefill gemm: thin product: %s", cudaGetErrorString(e));
@@ -341,11 +381,13 @@ bool Gemm::prepare_handle(std::string& err) {
     // which would otherwise stall the first prompt.  The thin products (N <= 256) are our own kernel; cuBLAS keeps the
     // FP16 native projections and the PLE block's key and value products (BF16, at the chunk sizes of the list below).
     warm_prompt_kernels();
+#if BASALT_CUDA_CC >= 80
     {
         cudaFuncAttributes fa;
         (void) cudaFuncGetAttributes(&fa, thin_kernel<false>);
         (void) cudaGetLastError();
     }
+#endif
     // The PLE products run over sub-batches of a long chunk (up to the whole chunk), and cuBLAS picks a different kernel
     // for a long M than for a short one: each distinct kernel loads on its first launch (about ten milliseconds the first
     // long one).  Warm a short and the long sizes a prompt chunk reaches; the long ones when the card has the room.

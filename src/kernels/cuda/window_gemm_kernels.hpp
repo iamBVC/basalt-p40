@@ -14,6 +14,10 @@ const Kernel& q8(int nt);
 const Kernel& nvfp4(int nt);
 const Kernel& nvfp4_swiglu(int nt);
 
+#if BASALT_CUDA_CC == 61
+inline constexpr int kSimtTokens = 8;
+#endif
+
 template <int F, int RS, int NM, int CH, int ST, int NT, int MW, int CS = 1> Kernel make_kernel() {
     using C = Cfg<F, RS, NM, CH, ST>;
     Kernel k;

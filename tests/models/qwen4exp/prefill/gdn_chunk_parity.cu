@@ -42,6 +42,7 @@ __device__ __forceinline__ float warp_sum(float v) {
 }
 
 // ------------------------------------------------------------------ the kernel before (verbatim)
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
 __device__ __forceinline__ void gdn_cp4(float* smem, const float* gmem) {
     asm volatile("cp.async.ca.shared.global [%0], [%1], 4;\n" ::"r"((unsigned) __cvta_generic_to_shared(smem)), "l"(gmem));
 }
@@ -50,6 +51,14 @@ __device__ __forceinline__ void gdn_cp16(float* smem, const float* gmem) {
 }
 __device__ __forceinline__ void gdn_cp_commit() { asm volatile("cp.async.commit_group;\n" ::); }
 __device__ __forceinline__ void gdn_cp_wait_prev() { asm volatile("cp.async.wait_group 1;\n" ::); }
+#else
+__device__ __forceinline__ void gdn_cp4(float* dest, const float* src) { *dest = *src; }
+__device__ __forceinline__ void gdn_cp16(float* dest, const float* src) {
+    *reinterpret_cast<float4*>(dest) = *reinterpret_cast<const float4*>(src);
+}
+__device__ __forceinline__ void gdn_cp_commit() {}
+__device__ __forceinline__ void gdn_cp_wait_prev() {}
+#endif
 constexpr int VPK = HV / HK;
 constexpr int GDN_WC = 16, GDN_WNCB = S / GDN_WC, GDN_WTB = 16;
 __global__ void __launch_bounds__(GDN_WC * 8) gdn_rec_wl_kernel(float* __restrict__ state, const float* __restrict__ h,

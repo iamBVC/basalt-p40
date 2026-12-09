@@ -319,7 +319,13 @@ bool dec_moe_peer_launch(const DmPeerArgs& a, int blocks, void* stream, bool q2)
     return true;
 }
 
-__global__ void dm_table_put_kernel(const __grid_constant__ DmTablePut a) {
+__global__ void dm_table_put_kernel(
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 700
+    const __grid_constant__ DmTablePut a
+#else
+    const DmTablePut a
+#endif
+) {
     for (int i = (int) threadIdx.x; i < a.n; i += (int) blockDim.x) a.tab[a.idx[i]] = a.val[i];
 }
 

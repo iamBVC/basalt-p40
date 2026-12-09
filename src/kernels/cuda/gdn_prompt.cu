@@ -1,5 +1,5 @@
 // src/kernels/cuda/gdn_prompt.cu - the prompt path's GDN (include/basalt/kernels/gdn_prompt.hpp): gates, conv, and the
-// gated delta rule in chunks of 16 tokens on the tensor cores.
+// gated delta rule. Tensor-core builds solve the recurrence in chunks of 16 tokens; Pascal runs it token by token.
 // Per chunk and key head, gdn_prepare_kernel convolves q/k and builds the L2-normalized BF16 q/k packet, and per value
 // head the within-chunk solve (I + L)^-1 diag(beta), the decayed q.k products and the cumulative decays;
 // gdn_chunk_kernel then convolves the values and carries the FP32 state across the chunks: prediction K S and history
@@ -27,7 +27,6 @@ constexpr int S = 128, HK = 16;
 template <int HV> __host__ __device__ constexpr int conv_channels() { return 2 * HK * S + HV * S; }
 constexpr int CK = 16;     // tokens per chunk
 constexpr int NTH = 256;   // threads of the prepare kernel
-constexpr float kLog2E = 1.4426950408889634f;
 
 // q/k of one key head and chunk; shared by the key head's value heads
 struct alignas(256) QkChunk {
@@ -46,6 +45,8 @@ struct alignas(256) Control {
 static_assert(sizeof(QkChunk) == 8192 && sizeof(Control) == 2304, "packet sizes");
 
 __host__ __device__ constexpr int vector_index(int row, int col) { return row * S + (col ^ (row * 8)); }
+#if BASALT_CUDA_CC != 61
+constexpr float kLog2E = 1.4426950408889634f;
 __host__ __device__ constexpr int square_index(int row, int col) { return row * CK + (col ^ (((row >> 1) & 3) * 4)); }
 // a 16 x 16 matrix in TF32 MMA A-fragment order: lane (row % 8, col % 8 / 2) holds, per 8 columns, (row, even col),
 // (row + 8, even col), (row, odd col), (row + 8, odd col) as one 16-byte word (ninfer's control_fragment_index)
@@ -92,6 +93,7 @@ __device__ __forceinline__ void mma_tf32(float (&c)[4], unsigned a0, unsigned a1
 __device__ __forceinline__ void cp16(void* dst, const void* src, int bytes) {
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" ::"r"(smem_addr(dst)), "l"(src), "r"(bytes));
 }
+#endif
 // FP32 or BF16 activations (a dense prompt chunk passes BF16 rows, a caller on the FP32 path FP32)
 __device__ __forceinline__ float ld1(const float* p) { return *p; }
 __device__ __forceinline__ float ld1(const __nv_bfloat16* p) { return __bfloat162float(*p); }
@@ -108,12 +110,14 @@ __device__ __forceinline__ float conv_silu(float v0, float v1, float v2, float x
 
 template <int G> struct PrepareShared {
     QkChunk qk;
+#if BASALT_CUDA_CC != 61
     Control control[G];
     float gram[2][CK * CK];   // K K^T and Q K^T before the decays
     float prefix[G][CK];
     float beta[G][CK];
     float lower[G][CK * CK];
     float inv[G][CK * CK];   // (I + L)^-1, square layout
+#endif
     float sumsq[NTH / 32][CK];   // the q (warps 0 .. 3) and k (4 .. 7) rows' squares, per warp
 };
 
@@ -128,7 +132,7 @@ __global__ void __launch_bounds__(NTH, 2) gdn_prepare_kernel(const float* __rest
     constexpr int C = conv_channels<HV>(), G = HV / HK;
     __shared__ PrepareShared<G> sm;
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
-    const int qh = blockIdx.x % HK, chunk = blockIdx.x / HK;
+    const int qh = blockIdx.x % HK, chunk = blockIdx.x / HK, chunks = (T + CK - 1) / CK;
     const int start = chunk * CK, length = min(CK, T - start);
     // the conv: thread = channel (q for warps 0 .. 3, k for 4 .. 7), sliding down the chunk's rows
     const int col = tid & (S - 1), ch = (tid < S ? 0 : HK * S) + qh * S + col;
@@ -160,6 +164,7 @@ __global__ void __launch_bounds__(NTH, 2) gdn_prepare_kernel(const float* __rest
             dst[vector_index(r, col)] = __float2bfloat16_rn(v[r] * inv);
         }
     }
+#if BASALT_CUDA_CC != 61
     if (tid < 32)
 #pragma unroll
         for (int j = 0; j < G; ++j) sm.control[j].pad[tid] = 0;
@@ -236,19 +241,89 @@ __global__ void __launch_bounds__(NTH, 2) gdn_prepare_kernel(const float* __rest
         sm.control[j].solve[fragment_index(r, c)] = sm.inv[j][square_index(r, c)] * sm.beta[j][c];
     }
     __syncthreads();
-    const int chunks = (T + CK - 1) / CK;
     constexpr int CW = (int) (sizeof(Control) / 16);
     for (int e = tid; e < G * CW; e += NTH) {
         const int j = e / CW;
         reinterpret_cast<uint4*>(ctl_out + (int64_t) (qh + j * HK) * chunks + chunk)[e % CW] =
             reinterpret_cast<const uint4*>(&sm.control[j])[e % CW];
     }
+#else
+    __syncthreads();
+#endif
     uint4* qd = reinterpret_cast<uint4*>(qk_out + (int64_t) qh * chunks + chunk);
     const uint4* qs4 = reinterpret_cast<const uint4*>(&sm.qk);
 #pragma unroll
     for (int i = tid; i < (int) (sizeof(QkChunk) / 16); i += NTH) qd[i] = qs4[i];
 }
 
+#if BASALT_CUDA_CC == 61
+constexpr int kSerialThreads = 128;
+constexpr int kSerialCols = 4;
+constexpr int kSerialStripe = (kSerialThreads / 32) * kSerialCols;
+
+// Each warp keeps four value columns in registers, split across eight groups of key rows.
+template <class In, int HV>
+__global__ void __launch_bounds__(kSerialThreads) gdn_serial_kernel(
+    float* __restrict__ state, const float* __restrict__ hist, const In* __restrict__ qkv,
+    const float* __restrict__ conv_w, const QkChunk* __restrict__ qk, const float* __restrict__ gate,
+    const float* __restrict__ beta, __nv_bfloat16* __restrict__ y, int T) {
+    constexpr int C = conv_channels<HV>(), groups = 32 / kSerialCols, keys = S / groups;
+    constexpr size_t stride = (size_t) HV * S;
+    __shared__ QkChunk packet;
+    const int tid = threadIdx.x, lane = tid & 31, group = lane / kSerialCols;
+    const int head = blockIdx.x, col = blockIdx.y * kSerialStripe + (tid / 32) * kSerialCols + lane % kSerialCols;
+    const int value = head * S + col, channel = 2 * HK * S + value;
+    const int chunks = (T + CK - 1) / CK;
+    const QkChunk* head_qk = qk + (size_t) (head % HK) * chunks;
+    const float4 vw = *reinterpret_cast<const float4*>(conv_w + channel * 4);
+    const float w[4] = {vw.x, vw.y, vw.z, vw.w};
+    float x0 = hist[channel * 3], x1 = hist[channel * 3 + 1], x2 = hist[channel * 3 + 2];
+    float st[keys];
+#pragma unroll
+    for (int r = 0; r < keys; ++r) st[r] = state[(size_t) (r * groups + group) * stride + value];
+
+    for (int chunk = 0; chunk < chunks; ++chunk) {
+        const auto* src = reinterpret_cast<const uint4*>(head_qk + chunk);
+        auto* dst = reinterpret_cast<uint4*>(&packet);
+#pragma unroll
+        for (int i = tid; i < (int) (sizeof(QkChunk) / 16); i += kSerialThreads) dst[i] = src[i];
+        __syncthreads();
+        const int start = chunk * CK, length = min(CK, T - start);
+        for (int i = 0; i < length; ++i) {
+            const int t = start + i;
+            const float x = ld1(qkv + (size_t) t * C + channel);
+            const float v = conv_silu<In>(x0, x1, x2, x, w);
+            x0 = x1; x1 = x2; x2 = x;
+            const size_t control = (size_t) t * HV + head;
+            const float decay = __expf(gate[control]);
+            float k[keys], prediction = 0.0f;
+#pragma unroll
+            for (int r = 0; r < keys; ++r) {
+                k[r] = __bfloat162float(packet.k[vector_index(i, r * groups + group)]);
+                prediction = fmaf(st[r], k[r], prediction);
+            }
+#pragma unroll
+            for (int o = 16; o >= kSerialCols; o >>= 1)
+                prediction += __shfl_xor_sync(0xffffffffu, prediction, o);
+            const float delta = (v - decay * prediction) * beta[control];
+            float out = 0.0f;
+#pragma unroll
+            for (int r = 0; r < keys; ++r) {
+                st[r] = fmaf(decay, st[r], k[r] * delta);
+                const float query = __bfloat162float(packet.q[vector_index(i, r * groups + group)]);
+                out = fmaf(st[r], query, out);
+            }
+#pragma unroll
+            for (int o = 16; o >= kSerialCols; o >>= 1)
+                out += __shfl_xor_sync(0xffffffffu, out, o);
+            if (group == 0) y[(size_t) t * stride + value] = __float2bfloat16_rn(out * rsqrtf((float) S));
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int r = 0; r < keys; ++r) state[(size_t) (r * groups + group) * stride + value] = st[r];
+}
+#else
 // ---------------------------------------------------------------- the recurrence
 // Block (value head, DV-column stripe): DV / 8 consumer warps, warp w owning value columns 8 w .. 8 w + 7 of the
 // stripe and all 128 key rows of the state in its MMA accumulators, and one producer warp that streams the chunks
@@ -495,6 +570,8 @@ __global__ void __launch_bounds__((DV / 8 + 1) * 32) gdn_chunk_kernel(float* __r
     else consume<In, HV, DV>(sm, state, hist, conv_w, y, head, vstart, chunks, T, warp, lane);
 }
 
+#endif
+
 __device__ __forceinline__ float sigm(float x) { return 1.0f / (1.0f + __expf(-x)); }
 
 // The output norm rmsnorm(o) * gamma * act(z) over each head's 128 columns, a block per token over all its heads, for
@@ -627,6 +704,7 @@ void check(const char* what) {
     }
 }
 
+#if BASALT_CUDA_CC != 61
 // The recurrence's stripe width: the fewest estimated nanoseconds over the chunks.  Per width the blocks an SM holds
 // (shared memory) and the time per 16-token chunk with one block on an SM and with two (they compete), measured on
 // the 5090; blocks past what the SMs hold run in further waves.  The model is ninfer's (recurrence/rtx5090/plan.cpp).
@@ -667,6 +745,7 @@ template <class In, int HV, int DV> void launch_chunk(float* state, const float*
     gdn_chunk_kernel<In, HV, DV><<<HV * (S / DV), (DV / 8 + 1) * 32, sizeof(ChunkShared<In, DV>), s>>>(state, hist, qkv, conv_w,
                                                                                                 qk, ctl, y, T);
 }
+#endif
 
 }  // namespace
 
@@ -685,7 +764,11 @@ void gdn_gates(const float* ab, const float* dt, const float* ssm_a, float* gate
 
 uint64_t gdn_work_bytes(int64_t T, int v_heads) {
     const int64_t chunks = (T + CK - 1) / CK;
+#if BASALT_CUDA_CC == 61
+    return (uint64_t) chunks * HK * sizeof(QkChunk);
+#else
     return (uint64_t) chunks * (HK * sizeof(QkChunk) + (uint64_t) v_heads * sizeof(Control));
+#endif
 }
 
 namespace {
@@ -699,6 +782,12 @@ void recurrence_impl(float* state, float* history, const In* qkv, const float* c
         const cudaStream_t s = (cudaStream_t) stream;
         const int chunks = (int) ((T + CK - 1) / CK);
         QkChunk* qk = static_cast<QkChunk*>(work);
+#if BASALT_CUDA_CC == 61
+        gdn_prepare_kernel<In, HV><<<(unsigned) (HK * chunks), NTH, 0, s>>>(history, qkv, conv_w, gate, beta, eps, (int) T,
+                                                                            qk, nullptr);
+        gdn_serial_kernel<In, HV><<<dim3(HV, S / kSerialStripe), kSerialThreads, 0, s>>>(state, history, qkv, conv_w, qk,
+                                                                                       gate, beta, y, (int) T);
+#else
         Control* ctl = reinterpret_cast<Control*>(qk + (int64_t) HK * chunks);
         gdn_prepare_kernel<In, HV><<<(unsigned) (HK * chunks), NTH, 0, s>>>(history, qkv, conv_w, gate, beta, eps, (int) T,
                                                                             qk, ctl);
@@ -717,6 +806,7 @@ void recurrence_impl(float* state, float* history, const In* qkv, const float* c
         case 32: launch_chunk<In, HV, 32>(state, history, qkv, conv_w, qk, ctl, y, (int) T, dev, s); break;
         default: launch_chunk<In, HV, 64>(state, history, qkv, conv_w, qk, ctl, y, (int) T, dev, s); break;
         }
+#endif
         // the history after the chunk, once both kernels have read the one before it
         gdn_conv_hist_kernel<In, HV><<<C / 128, 128, 0, s>>>(history, qkv, T);
         constexpr unsigned NT = kNormWarps * 32;

@@ -5,6 +5,7 @@
 // src/ops/linear/swiglu/q8/shapes/n12288_k2048.cu and src/ops/dynamic_grouped_conv/add/add.cpp. The output here is FP32
 // rows [token][row] in place of BF16, and the gate/up pair runs as two products.
 #include "basalt/kernels/q8_mma.hpp"
+#include "basalt/kernels/mma_f16.cuh"
 #include "basalt/kernels/pdl.hpp"
 
 #include <cuda_bf16.h>
@@ -16,6 +17,13 @@
 namespace basalt::kernels::q8mma {
 namespace {
 
+struct Segs {
+    Seg s[kMaxSegs];
+    int tile0[kMaxSegs];   // each segment's first row tile
+    int n;
+};
+
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
 __device__ __forceinline__ int swizzle_xor_64(int row, int col) { return col ^ ((row & 7) << 3); }
 __device__ __forceinline__ unsigned smem_addr(const void* p) { return (unsigned) __cvta_generic_to_shared(p); }
 __device__ __forceinline__ void cp_async_cg(void* dst, const void* src, int bytes) {
@@ -38,11 +46,7 @@ __device__ __forceinline__ void mma_bf16(float (&c)[4], const unsigned (&a)[4], 
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
 }
 
-struct Segs {
-    Seg s[kMaxSegs];
-    int tile0[kMaxSegs];   // each segment's first row tile
-    int n;
-};
+#endif
 
 template <int BlockRows, int BlockTokens, int BlockK, int WarpRows, int WarpTokens, int ActivationStages, int MinBlocksPerSm>
 struct Schedule {
@@ -64,6 +68,7 @@ struct Schedule {
 template <class Cfg>
 __global__ __launch_bounds__(Cfg::kThreads, Cfg::kMinBlocksPerSm) void q8_a16_mma_kernel(
     const __nv_bfloat16* __restrict__ x, const Segs segs, int k, int n) {
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
     // the block's matrix: the segments' row tiles follow each other along x
     int seg = 0;
     while (seg + 1 < segs.n && (int) blockIdx.x >= segs.tile0[seg + 1]) ++seg;
@@ -254,6 +259,7 @@ __global__ __launch_bounds__(Cfg::kThreads, Cfg::kMinBlocksPerSm) void q8_a16_mm
             store(r0 + 8, c0 + 1, a[3]);
         }
     }
+#endif
 }
 
 struct Args {
@@ -263,13 +269,69 @@ struct Args {
     cudaStream_t s;
 };
 
+constexpr int kSimtWarps = 4;
+
+__device__ __forceinline__ float reduce_sum(float v) {
+    for (int offset = 16; offset > 0; offset /= 2)
+        v += __shfl_down_sync(0xffffffffu, v, offset);
+    return v;
+}
+
+template <bool Sliced>
+__global__ void q8_a16_simt_kernel(const uint16_t* __restrict__ x, const Segs segs, int k, int n, int tiles) {
+    pdl_wait();
+    const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+    const int64_t total = (int64_t) tiles * n;
+    for (int64_t task = blockIdx.x; task < total; task += gridDim.x) {
+        const int tile = (int) (task % tiles);
+        const int token = (int) (task / tiles);
+        int seg = 0;
+        while (seg + 1 < segs.n && tile >= segs.tile0[seg + 1]) ++seg;
+        const Seg& s = segs.s[seg];
+        const int row = (tile - segs.tile0[seg]) * kSimtWarps + warp;
+        if (row >= s.rows) continue;
+
+        const auto* q = reinterpret_cast<const int8_t*>(s.codes) + (int64_t) row * k;
+        const auto* d = reinterpret_cast<const uint16_t*>(s.scales) + (int64_t) row * (k / 32);
+        const auto* a = x + (int64_t) token * k;
+        float acc = 0.0f;
+        for (int g = 0; g < k / 32; ++g) {
+            const int i = g * 32 + lane;
+            const float act = __uint_as_float((unsigned) a[i] << 16);
+            const float scale = __half2float(__ushort_as_half(d[g]));
+            if constexpr (Sliced) {
+                const float dot = reduce_sum((float) q[i] * act);
+                if (lane == 0) acc = fmaf(dot, scale, acc);
+            } else {
+                const float w = __bfloat162float(__float2bfloat16_rn((float) q[i] * scale));
+                acc = fmaf(w, act, acc);
+            }
+        }
+        if constexpr (!Sliced) acc = reduce_sum(acc);
+        if (lane == 0) s.y[(int64_t) token * s.ld_y + row] = acc;
+    }
+}
+
+template <bool Sliced>
+void launch_simt(const Args& a) {
+    Segs sg{};
+    int tiles = 0;
+    for (int i = 0; i < a.nseg; ++i) {
+        sg.s[i] = a.segs[i];
+        sg.tile0[i] = tiles;
+        tiles += (a.segs[i].rows + kSimtWarps - 1) / kSimtWarps;
+    }
+    sg.n = a.nseg;
+    const int64_t total = (int64_t) tiles * a.n;
+    if (total == 0) return;
+    const dim3 grid((unsigned) (total < 65535 ? total : 65535));
+    launch_pdl(q8_a16_simt_kernel<Sliced>, grid, dim3(32 * kSimtWarps), 0, a.s, a.x, sg, a.k, a.n, tiles);
+}
+
 template <class Cfg>
 void launch(const Args& a) {
-    static bool attr = false;
-    if (!attr) {
-        cudaFuncSetAttribute(q8_a16_mma_kernel<Cfg>, cudaFuncAttributeMaxDynamicSharedMemorySize, Cfg::kSharedBytes);
-        attr = true;
-    }
+    static mma_f16::MmaSmemCache cache;
+    if (!mma_f16::mma_smem_ready(cache, q8_a16_mma_kernel<Cfg>, Cfg::kSharedBytes)) return launch_simt<false>(a);
     Segs sg{};
     int tiles = 0;
     for (int i = 0; i < a.nseg; ++i) {
@@ -317,6 +379,7 @@ struct SlicedStorage {
     };
 };
 
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
 __device__ __forceinline__ void cp_async_ca16(void* dst, const void* src, int bytes) {
     asm volatile("cp.async.ca.shared.global [%0], [%1], 16, %2;\n" ::"r"(smem_addr(dst)), "l"(src), "r"(bytes));
 }
@@ -324,10 +387,12 @@ __device__ __forceinline__ unsigned i8x2_bf16x2(unsigned w) {
     const __nv_bfloat162 p = __floats2bfloat162_rn((float) (int8_t) (w & 0xffu), (float) (int8_t) ((w >> 8) & 0xffu));
     return *reinterpret_cast<const unsigned*>(&p);
 }
+#endif
 
 template <class S, bool SharedScales>
 __global__ __launch_bounds__(S::kThreads) void q8_sliced_kernel(const __nv_bfloat16* __restrict__ x, const Segs segs, int k,
                                                                 int n) {
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
     constexpr int kTileK = S::kWarpK, kWarps = S::kKWarps, kRowsPerCta = S::kRows, kGroupK = S::kBlockK, kTileCols = S::kCap;
     constexpr int kNt = kTileCols / 8;
     int seg = 0;
@@ -494,11 +559,15 @@ __global__ __launch_bounds__(S::kThreads) void q8_sliced_kernel(const __nv_bfloa
             }
         }
     }
+#endif
 }
 
 template <int Cap, int KW, int MinBlocks, bool SharedScales>
 void launch_sliced(const Args& a) {
     using S = Sliced<Cap, KW, MinBlocks, SharedScales>;
+    constexpr int smem = (int) sizeof(SlicedStorage<S>);
+    static mma_f16::MmaSmemCache cache;
+    if (!mma_f16::mma_smem_ready(cache, q8_sliced_kernel<S, SharedScales>, smem)) return launch_simt<true>(a);
     Segs sg{};
     int tiles = 0;
     for (int i = 0; i < a.nseg; ++i) {
@@ -507,12 +576,6 @@ void launch_sliced(const Args& a) {
         tiles += a.segs[i].rows / S::kRows;
     }
     sg.n = a.nseg;
-    constexpr int smem = (int) sizeof(SlicedStorage<S>);
-    static bool attr = false;
-    if (!attr) {
-        cudaFuncSetAttribute(q8_sliced_kernel<S, SharedScales>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
-        attr = true;
-    }
     const dim3 grid((unsigned) tiles, (unsigned) ((a.n + Cap - 1) / Cap));
     launch_pdl(q8_sliced_kernel<S, SharedScales>, grid, dim3(S::kThreads), (size_t) smem, a.s,
                reinterpret_cast<const __nv_bfloat16*>(a.x), sg, a.k, a.n);

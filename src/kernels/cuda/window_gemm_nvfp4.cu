@@ -2,8 +2,22 @@
 // SwiGLU pair (window_gemm.cuh).
 // Adapted from Infernix (Ian Ranson and contributors), Apache-2.0: see THIRD_PARTY_LICENSES.
 #include "window_gemm_kernels.hpp"
+#if BASALT_CUDA_CC == 61
+#include "window_gemm_simt.cuh"
+#endif
 
 namespace basalt::kernels::wgemm::detail {
+#if BASALT_CUDA_CC == 61
+const Kernel& nvfp4(int) {
+    static const Kernel k = make_simt_kernel<Format::Nvfp4, 256>();
+    return k;
+}
+
+const Kernel& nvfp4_swiglu(int) {
+    static const Kernel k = make_simt_kernel<Format::Nvfp4, 256, true>();
+    return k;
+}
+#else
 namespace {
 constexpr int F = (int) Format::Nvfp4, CH = 256, ST = 4, MW = 1;
 }
@@ -19,5 +33,6 @@ const Kernel& nvfp4_swiglu(int nt) {
                         k4 = make_kernel<F, 32, 2, CH, ST, 4, MW>(), k8 = make_kernel<F, 32, 2, CH, ST, 8, MW>();
     return nt > 4 ? k8 : nt > 2 ? k4 : nt > 1 ? k2 : k1;
 }
+#endif
 
 }  // namespace basalt::kernels::wgemm::detail

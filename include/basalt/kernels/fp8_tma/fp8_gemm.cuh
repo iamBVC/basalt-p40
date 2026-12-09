@@ -16,6 +16,61 @@
 
 namespace basalt::kernels::fp8_tma {
 
+struct Fp8A8Operands {
+    const std::uint8_t* x;
+    const float* x_scales;
+    const std::uint8_t* codes;
+    const __nv_bfloat16* scales;
+    int rows, k, tokens;
+};
+
+// Coordinates are logical output rows and tokens of the complete call.
+struct LinearBf16Output {
+    __nv_bfloat16* data;
+    std::int32_t rows;
+    __device__ __forceinline__ __nv_bfloat16* at(int row, int token) const {
+        return data + static_cast<std::int64_t>(token) * rows + row;
+    }
+    __device__ __forceinline__ void store(int row, int token, float value) const { *at(row, token) = __float2bfloat16_rn(value); }
+    __device__ __forceinline__ void store_vector(int row, int token, uint4 values) const { store_vec(at(row, token), values); }
+};
+
+#if BASALT_CUDA_CC == 61
+
+// A coalesced load of E4M3 bytes into shared FP32. Every thread participates in both barriers.
+struct Fp8SimtTile {
+    static constexpr int kRows = 32, kTokens = 8, kStep = 32;
+    float x[kTokens][kStep];
+    float w[kStep][kRows + 1];
+
+    __device__ static float decode(std::uint8_t code) {
+        __nv_fp8_e4m3 v;
+        v.__x = code;
+        return static_cast<float>(v);
+    }
+
+    __device__ float dot(const Fp8A8Operands& p, int token_base, int row_base, int begin, int length) {
+        const int lane = threadIdx.x, group = threadIdx.y;
+        const int token = token_base + group;
+        float result = 0.0F;
+        for (int k = begin; k < begin + length; k += kStep) {
+            x[group][lane] = token < p.tokens ? decode(p.x[std::int64_t(token) * p.k + k + lane]) : 0.0F;
+#pragma unroll
+            for (int r = group; r < kRows; r += kTokens) {
+                const int row = row_base + r;
+                w[lane][r] = row < p.rows ? decode(p.codes[std::int64_t(row) * p.k + k + lane]) : 0.0F;
+            }
+            __syncthreads();
+#pragma unroll
+            for (int j = 0; j < kStep; ++j) result = fmaf(x[group][j], w[j][lane], result);
+            __syncthreads();
+        }
+        return result;
+    }
+};
+
+#else
+
 // ---- schedules ----------------------------------------------------------------------------------------------------
 
 enum class Fp8MmaFragmentPipeline : std::uint8_t { Serial, PingPong };
@@ -115,25 +170,6 @@ struct Fp8IdentityRows {
 };
 
 // ---- operands and outputs -----------------------------------------------------------------------------------------
-
-struct Fp8A8Operands {
-    const std::uint8_t* x;
-    const float* x_scales;
-    const std::uint8_t* codes;
-    const __nv_bfloat16* scales;
-    int rows, k, tokens;
-};
-
-// Coordinates are logical output rows and tokens of the complete call.
-struct LinearBf16Output {
-    __nv_bfloat16* data;
-    std::int32_t rows;
-    __device__ __forceinline__ __nv_bfloat16* at(int row, int token) const {
-        return data + static_cast<std::int64_t>(token) * rows + row;
-    }
-    __device__ __forceinline__ void store(int row, int token, float value) const { *at(row, token) = __float2bfloat16_rn(value); }
-    __device__ __forceinline__ void store_vector(int row, int token, uint4 values) const { store_vec(at(row, token), values); }
-};
 
 struct LinearIdentityEpilogue {
     __device__ __forceinline__ float apply(int, int, float value) const { return value; }
@@ -912,5 +948,7 @@ struct SharedA8Epilogue {
 
 using Fp8A8T16R64K128 = Fp8A8MmaSchedule<16, 64, 128, 1, 2, 2, 4, Cache::cg, Cache::cg,
                                          Fp8MmaFragmentPipeline::PingPong, Fp8MmaRaster::TokenFast>;
+
+#endif
 
 }  // namespace basalt::kernels::fp8_tma

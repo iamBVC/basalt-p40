@@ -12,6 +12,7 @@
 // stores write it out, so no thread waits on a load or a store of its own; the tile's token scales are copied into
 // shared memory at the block's start for the same reason.  FP32 outputs go straight from the accumulators.
 #include "basalt/prefill/fp4_dense.hpp"
+#include "basalt/core/cuda_cc.hpp"
 
 #include "basalt/kernels/silu.cuh"
 
@@ -30,6 +31,7 @@
 
 #include "basalt/log.hpp"
 
+#if BASALT_CUDA_CC >= 100
 namespace basalt::prefill::fp4_dense {
 namespace {
 
@@ -174,7 +176,7 @@ template <int N, class F> __device__ __forceinline__ void with_live(int live, F&
 // the up product of the same outputs), and the output is silu(s_gate g) (s_up u).  ADD: dst += the product.
 // BF: the plain product's dst is BF16, rounded once (Add widens it, adds in fp32 and rounds once).
 template <bool SWIGLU, bool ADD, bool BF = false>
-__global__ __launch_bounds__(kThreads, 1) void kernel(const __grid_constant__ Params p) {
+__global__ __launch_bounds__(kThreads, 1) void kernel(const BASALT_GRID_CONSTANT Params p) {
     constexpr int branches = SWIGLU ? 2 : 1;
     constexpr int loaded_rows = kBR / branches;
     extern __shared__ __align__(128) unsigned char shared_bytes[];
@@ -787,3 +789,41 @@ void swiglu(const void* w_gate, const void* w_up, const float* s_gate, const flo
 }
 
 }  // namespace basalt::prefill::fp4_dense
+#else
+namespace basalt::prefill::fp4_dense {
+namespace {
+[[noreturn]] void unsupported() {
+    basalt::log::error("basalt", "fp4 dense: block-scaled FP4 GEMM requires sm_100 or newer");
+    std::exit(1);
+}
+}
+size_t act_bytes(int64_t rows, int64_t cols) {
+    const size_t padded = ((size_t) rows + 255) & ~(size_t) 255;
+    return (size_t) rows * (size_t) (cols / 2) + padded * (size_t) (cols / 16);
+}
+void quantize(const float*, int64_t rows, int64_t, int64_t, void*, float*, void*) { if (rows > 0) unsupported(); }
+void quantize_amax(const uint16_t*, const float*, int64_t rows, int64_t, int64_t, void*, float*, void*) { if (rows > 0) unsupported(); }
+void rms_norm_quantize(const float*, const float*, float, int64_t rows, int64_t, void*, float*, float*, void*) {
+    if (rows > 0) unsupported();
+}
+void product(const void*, const float*, int64_t rows, int64_t, const void*, const float*, int64_t tokens, float*, int64_t,
+             bool, void*) {
+    if (rows > 0 && tokens > 0) unsupported();
+}
+void product_bf16(const void*, const float*, int64_t rows, int64_t, const void*, const float*, int64_t tokens, uint16_t*,
+                  int64_t, void*) {
+    if (rows > 0 && tokens > 0) unsupported();
+}
+void product_add_bf16(const void*, const float*, int64_t rows, int64_t, const void*, const float*, int64_t tokens,
+                      uint16_t*, int64_t, void*) {
+    if (rows > 0 && tokens > 0) unsupported();
+}
+void rms_norm_quantize(const uint16_t*, const float*, float, int64_t rows, int64_t, void*, float*, uint16_t*, void*) {
+    if (rows > 0) unsupported();
+}
+void swiglu(const void*, const void*, const float*, const float*, int64_t rows, int64_t, const void*, const float*,
+            int64_t tokens, uint16_t*, int64_t, void*, float*) {
+    if (rows > 0 && tokens > 0) unsupported();
+}
+}  // namespace basalt::prefill::fp4_dense
+#endif

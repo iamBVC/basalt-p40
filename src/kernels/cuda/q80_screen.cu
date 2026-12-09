@@ -261,7 +261,9 @@ __global__ void __launch_bounds__(128) q80_screen_score_cols_kernel(const uint4*
         xs[b][c] = 0.0f;
     }
     __syncthreads();
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
     const int r = lane >> 2, t = lane & 3;
+#endif
     for (; tile < n_tiles; tile += (int) gridDim.x) {
         uint4 wn[NW];
         uint32_t sn[NW];
@@ -274,7 +276,8 @@ __global__ void __launch_bounds__(128) q80_screen_score_cols_kernel(const uint4*
                 sn[j] = __ldcs(sc + base + (size_t) j * 32);
             }
         }
-            float acc[kTopGroups][4][2][2];   // column group, row group, (row r / r + 8 of the MMA), column 2t / 2t + 1
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
+        float acc[kTopGroups][4][2][2];   // column group, row group, (row r / r + 8 of the MMA), column 2t / 2t + 1
     #pragma unroll
         for (int cg = 0; cg < kTopGroups; ++cg)
     #pragma unroll
@@ -334,6 +337,30 @@ __global__ void __launch_bounds__(128) q80_screen_score_cols_kernel(const uint4*
                 for (int cc = 0; cc < 2; ++cc)
     #pragma unroll
                     for (int cg = 0; cg < kTopGroups; ++cg) red[warp][cg * 8 + 2 * t + cc][16 * mi + 8 * i + r] = acc[cg][mi * 2][i][cc];
+#else
+        // A lane owns one row. Each warp contributes the same contiguous groups as the MMA path.
+        for (int c = 0; c < nc; ++c) {
+            float acc = 0.0f;
+#pragma unroll
+            for (int j = 0; j < NW; ++j) {
+                const uint32_t ww[4] = {w[j].x, w[j].y, w[j].z, w[j].w};
+#pragma unroll
+                for (int h = 0; h < 2; ++h) {
+                    const int g = 2 * (warp * NW + j) + h;
+                    const int* q = reinterpret_cast<const int*>(x[c * NB + g].qs);
+                    int dot = 0;
+#pragma unroll
+                    for (int i = 0; i < 8; ++i) {
+                        const int levels = (int) ((ww[2 * h + i / 4] >> (2 * (i % 4))) & 0x03030303u);
+                        dot = DP4A(levels, __ldg(q + i), dot);
+                    }
+                    const float scale = __half2float(__ushort_as_half((unsigned short) (s[j] >> (16 * h))));
+                    acc += scale * (xdd[g][c] * (float) dot - 1.5f * xs[g][c]);
+                }
+            }
+            red[warp][c][lane] = acc;
+        }
+#endif
         __syncthreads();
         const int row = tile * 32 + lane;
         for (int c = warp; c < nc; c += 4) {

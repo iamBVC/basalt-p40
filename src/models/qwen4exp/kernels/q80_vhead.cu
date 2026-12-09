@@ -2,6 +2,7 @@
 //
 // Built with --use_fast_math like native_mmvq.cu, whose Q8_0 x q8_1 dot the exact rows repeat.
 #include "basalt/models/qwen4exp/kernels/q80_vhead.hpp"
+#include "basalt/core/cuda_cc.hpp"
 #include "basalt/kernels/dp4a.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/q80p.cuh"
@@ -225,6 +226,7 @@ __global__ void __launch_bounds__(WPB * WARP) q80p_rows_kernel(const uint8_t* __
 // stay live).  The MMA's k slots hold a quarter of the block for each lane group t: slot 4t.. the values 8t..8t+3 and slot
 // 16 + 4t.. the values 8t+4..8t+7, on both sides, so a fragment is two aligned 8-byte reads of a decoded row and of a
 // column's codes.  The tiles of a warp share a column group's fragments.
+#if BASALT_CUDA_CC >= 80
 constexpr int kWideWarps = 8, kWideMt = 2;
 constexpr int kWideFrom = 6;   // q80p_mmvq runs windows of this many columns or more on the wide pass (the same bits)
 template <int NB>
@@ -352,6 +354,7 @@ void launch_wide(const void* w, const void* x, float* y, int n_out, int ncols, c
     launch_pdl(q80p_wide_kernel<NB>, dim3((unsigned) g), dim3(kWideWarps * WARP), kWideSmem<NB>, s, (const uint8_t*) w,
                (const Q81Block*) x, y, n_out, ncols);
 }
+#endif
 
 // ---- the screen
 
@@ -512,7 +515,15 @@ __global__ void __launch_bounds__(WPB * WARP) q80p_screen_kernel(const uint8_t* 
 #pragma unroll
         for (int i = 0; i < VHIST / 32; ++i) v[i] = __ldcg(&vs->hist[c][i * 32 + lane]);
 #pragma unroll
-        for (int i = 0; i < VHIST / 32; ++i) tot[i] = __reduce_add_sync(0xffffffffu, v[i]);
+        for (int i = 0; i < VHIST / 32; ++i) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+            tot[i] = __reduce_add_sync(0xffffffffu, v[i]);
+#else
+            int sum = v[i];
+            for (int d = 16; d > 0; d >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, d);
+            tot[i] = sum;
+#endif
+        }
         unsigned run = 0, row_v = 0;
         int rw = -1;
 #pragma unroll
@@ -567,7 +578,7 @@ __global__ void __launch_bounds__(WPB * WARP) q80p_screen_kernel(const uint8_t* 
                 if (t0 == 0) t0 = t;
                 else if (t - t0 > kPubWaitNs) break;   // its own thresholds: complete, only wider
             }
-            __nanosleep(64);
+            spin_pause(64);
         }
     }
 }
@@ -611,7 +622,7 @@ __global__ void __launch_bounds__(256) q80p_fetch_kernel(const uint4* in, int n1
                 if (t0 == 0) t0 = t;
                 else if (t - t0 > kLinkWaitNs) break;
             }
-            __nanosleep(32);
+            spin_pause(32);
         }
         __threadfence_system();
         ok = got;
@@ -690,7 +701,7 @@ __global__ void __launch_bounds__(256) q80p_merge_kernel(float* __restrict__ y, 
                 if (t0 == 0) t0 = t;
                 else if (t - t0 > kLinkWaitNs) { d = kLinkFail; break; }
             }
-            __nanosleep(32);
+            spin_pause(32);
         }
         ok = (d & kLinkFail) == 0u;
         if (!ok) l[kLinkErr] = want;
@@ -814,6 +825,7 @@ void q80p_unpack(void* rows, int n_in, int64_t n, void* stream) {
 }
 
 void q80p_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream) {
+#if BASALT_CUDA_CC >= 80
     if (ncols <= kWideFrom - 1) {
         dispatch(weights, x_q8_1, y, n_in, n_out, ncols, nullptr, nullptr, stream, "q80p_mmvq", n_out);
         return;
@@ -827,6 +839,15 @@ void q80p_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in, int 
     if (n_in == 2048) launch_wide<64>(weights, x_q8_1, y, n_out, ncols, s);
     else launch_wide<80>(weights, x_q8_1, y, n_out, ncols, s);
     check("q80p_mmvq");
+#else
+    if (ncols < 1) dispatch(weights, x_q8_1, y, n_in, n_out, ncols, nullptr, nullptr, stream, "q80p_mmvq", n_out);
+    constexpr int cols_per_launch = 5;
+    for (int first = 0; first < ncols; first += cols_per_launch) {
+        const auto* x = static_cast<const Q81Block*>(x_q8_1) + (size_t) first * (n_in / 32);
+        dispatch(weights, x, y + (size_t) first * n_out, n_in, n_out, std::min(cols_per_launch, ncols - first),
+                 nullptr, nullptr, stream, "q80p_mmvq", n_out);
+    }
+#endif
 }
 
 size_t q80p_vhead_scratch_bytes() { return sizeof(VScratch); }

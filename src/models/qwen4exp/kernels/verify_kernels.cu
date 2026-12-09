@@ -3,6 +3,7 @@
 // The per-token arithmetic of every kernel here is transcribed from its single-token original (fused_gdn.cu,
 // elementwise.cu) with the same operation order, so a verify window reproduces plain decode bit for bit.
 #include "basalt/core/device_copy.hpp"
+#include "basalt/core/cuda_cc.hpp"
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
 #include "resident_plan.cuh"
 #include "basalt/kernels/gdn_commit.cuh"
@@ -258,12 +259,23 @@ __device__ __forceinline__ uint32_t* ctl_word(CommitCtl* c, int set, int which) 
     return c->w + (size_t) (set * 4 + which) * kCtlWords;
 }
 __device__ __forceinline__ uint32_t ld_acquire(const uint32_t* p) {
+#if BASALT_CUDA_CC >= 70
     uint32_t v;
     asm volatile("ld.acquire.gpu.global.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
     return v;
+#else
+    const uint32_t v = *reinterpret_cast<const volatile uint32_t*>(p);
+    __threadfence();
+    return v;
+#endif
 }
 __device__ __forceinline__ void st_release(uint32_t* p, uint32_t v) {
+#if BASALT_CUDA_CC >= 70
     asm volatile("st.release.gpu.global.u32 [%0], %1;" ::"l"(p), "r"(v) : "memory");
+#else
+    __threadfence();
+    *reinterpret_cast<volatile uint32_t*>(p) = v;
+#endif
 }
 __device__ __forceinline__ unsigned long long globaltimer() {
     unsigned long long t;
@@ -277,7 +289,7 @@ __device__ __forceinline__ void spin_until_eq(const uint32_t* p, uint32_t want, 
     if (threadIdx.x == 0 && threadIdx.y == 0) {
         const unsigned long long t0 = globaltimer();
         while (ld_acquire(p) != want) {
-            __nanosleep(64);
+            spin_pause(64);
             const unsigned long long el = globaltimer() - t0;
             if (el > kWaitPollNs &&
                 wait_give_up(abort, el, kFinisherBoundNs, wait_abort_code_of(kWaitCommitFinisher, (unsigned) what, 0u, blockIdx.x)))
@@ -475,7 +487,7 @@ __global__ void __launch_bounds__(32 * RG) gdn_commit_lazy_kernel(GdnCommitLayer
     uint32_t v = ld_acquire(stop);
     for (const unsigned long long t0 = globaltimer(); !tier_wait(v) && v != stop_value && globaltimer() - t0 < kLazyPfWaitNs;
          v = ld_acquire(stop))
-        __nanosleep(256);
+        spin_pause(256);
     if (!tier_wait(v)) return;
     // step k of every block covers [k * blocks + b, +1) * step of the ranges laid end to end; after its requests a block
     // reads the step's last word (it lands once that part is in L2), then looks at the stop word again
@@ -492,8 +504,15 @@ __global__ void __launch_bounds__(32 * RG) gdn_commit_lazy_kernel(GdnCommitLayer
             const uint64_t take = min(min(o1 - o, pf.n[r] - ro), (uint64_t) 32768);
             const char* src = (const char*) pf.p[r] + ro;
             if (take >= 16) {
+#if BASALT_CUDA_CC >= 90
                 asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;" ::"l"(src), "r"((unsigned) (take & ~15ull)) : "memory");
                 last = src + (take & ~15ull) - 16;
+#else
+                for (uint64_t q = 0; q < (take & ~15ull); q += 16) {
+                    const volatile uint32_t* v = reinterpret_cast<const volatile uint32_t*>(src + q);
+                    acc ^= v[0] ^ v[1] ^ v[2] ^ v[3];
+                }
+#endif
             }
             o += take;
         }
@@ -503,7 +522,7 @@ __global__ void __launch_bounds__(32 * RG) gdn_commit_lazy_kernel(GdnCommitLayer
         }
         if (!tier_wait(ld_acquire(stop))) break;
     }
-    if (acc == 0x9e3779b9u) ctl->w[(size_t) kCtlWords * 10 + 1] = acc;   // keeps the reads (never in practice)
+        if (acc == 0x9e3779b9u) ctl->w[(size_t) kCtlWords * 10 + 1] = acc;   // keeps the reads (never in practice)
 }
 
 // the same over a segmented window: blockIdx.y = the window row whose segment it commits (only a segment's first row)

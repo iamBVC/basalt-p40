@@ -1,5 +1,6 @@
 // src/prefill/moe_mxfp8.cu - see include/basalt/prefill/moe_mxfp8.hpp.
 #include "basalt/prefill/moe_mxfp8.hpp"
+#include "basalt/core/cuda_cc.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
@@ -10,6 +11,7 @@
 
 #include "basalt/log.hpp"
 
+#if BASALT_CUDA_CC >= 100
 namespace basalt::prefill::mxfp8 {
 namespace {
 
@@ -507,3 +509,27 @@ void run(const Product& p, void* stream) {
 }
 
 }  // namespace basalt::prefill::mxfp8
+#else
+namespace basalt::prefill::mxfp8 {
+namespace {
+[[noreturn]] void unsupported() {
+    basalt::log::error("basalt", "prefill mxfp8: block-scaled FP8 experts require sm_100 or newer");
+    std::exit(1);
+}
+}
+
+size_t act_bytes(int64_t rows, int64_t cols) {
+    const size_t codes = (size_t) rows * (size_t) cols;
+    const size_t scale_off = (codes + 15) & ~(size_t) 15;
+    return scale_off + (size_t) rows * (size_t) (cols >> 5);
+}
+void plan_blocks(const int32_t*, int n, int32_t*, void*) { if (n > 0) unsupported(); }
+void quantize_tokens(const float*, int64_t rows, int64_t, int64_t, void*, void*) { if (rows > 0) unsupported(); }
+void quantize_f16(const uint16_t*, int64_t rows, int64_t, int64_t, void*, void*) { if (rows > 0) unsupported(); }
+void quantize_range(const float*, int64_t, int64_t, void*, int64_t, const int32_t*, const int32_t*, int64_t rows, void*) {
+    if (rows > 0) unsupported();
+}
+void write_table(const BlobTable& t, unsigned long long*, void*) { if (t.n > 0) unsupported(); }
+void run(const Product& p, void*) { if (p.blocks > 0 && p.n > 0) unsupported(); }
+}  // namespace basalt::prefill::mxfp8
+#endif

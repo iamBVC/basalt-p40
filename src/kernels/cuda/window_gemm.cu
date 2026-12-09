@@ -217,6 +217,7 @@ struct Plan {
 
 std::atomic<int> plan_dev{-1};   // plan_device
 
+#if BASALT_CUDA_CC != 61
 // the SM count of the device that plans (plan_device's, else the current one)
 int sm_count() {
     static std::mutex mu;
@@ -253,6 +254,7 @@ int resident(const Kernel& k) {
     }
     return per_sm * sm_count();
 }
+#endif
 
 // An F8 call's warps per block (its K slices), from its shapes alone: more slices when its 16-row tiles are few
 int f8_warps(const Call& c) {
@@ -294,6 +296,11 @@ Plan plan_for(const Call& c, int groups = 1) {
     else
         for (int i = 0; i < c.n; ++i) p.tiles += (int) ((c.m[i].rows + rs - 1) / rs);
     p.nchunks = (int) (c.K / p.k->ch);
+#if BASALT_CUDA_CC == 61
+    p.cps = p.nchunks;
+    p.grid = p.tiles * groups;
+    return p;
+#else
     if (c.fmt == Format::F8) {   // whole K in each block: one item a tile, no slices
         p.cps = p.nchunks;
         p.grid = p.tiles;
@@ -325,6 +332,7 @@ Plan plan_for(const Call& c, int groups = 1) {
     }
     p.grid = (int) std::min<int64_t>((int64_t) p.tiles * p.ks * groups, R);
     return p;
+#endif
 }
 
 int64_t part_rows(const Call& c) {
@@ -402,6 +410,9 @@ void workspace_need(const Call& c, std::size_t& partial_floats, std::size_t& tic
 
 void gemm(const Call& c, const void* act, int T, const Workspace& ws, void* stream) {
     if (T <= 0) return;
+#if BASALT_CUDA_CC == 61
+    const int groups = 1 + (T - 1) / detail::kSimtTokens;
+#else
     const int groups = (T + kRows - 1) / kRows;
     if (groups > 1 && c.fmt == Format::F8) {   // FP8 slices K inside a block: its row groups run as calls of their own
         for (int r0 = 0; r0 < T; r0 += kRows) {
@@ -414,6 +425,7 @@ void gemm(const Call& c, const void* act, int T, const Workspace& ws, void* stre
         }
         return;
     }
+#endif
     const Plan p = plan_for(c, groups);
     if (c.n < 1 || c.n > kMaxMatrices || (c.epi == Epilogue::SwiGLU && (c.n != 2 || c.m[1].rows != c.m[0].rows)))
         refuse("matrices", c);
@@ -428,7 +440,9 @@ void gemm(const Call& c, const void* act, int T, const Workspace& ws, void* stre
     if (p.ks > 1 && ((size_t) groups * p.ks * kRows * pr > ws.partial_floats || (size_t) groups * p.tiles > ws.tickets_n))
         refuse("workspace too small", c);
     const Kernel& k = kernel_for(c, T > 32 ? 8 : T > 16 ? 4 : T > 8 ? 2 : 1);   // 8-column tiles; a row's sums are the same in any
+#if BASALT_CUDA_CC != 61
     resident(k);   // its smem allowance
+#endif
     Args a{};
     int t0 = 0;
     int64_t off = 0;

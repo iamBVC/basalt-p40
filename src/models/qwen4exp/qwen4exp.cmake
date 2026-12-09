@@ -53,14 +53,19 @@ add_library(model_qwen4exp_kernels STATIC
   src/models/qwen4exp/kernels/dense_tc.cu
   src/models/qwen4exp/kernels/dense_w8a8.cu
   src/models/qwen4exp/kernels/dense_sk.cu
-  src/models/qwen4exp/kernels/mid_chain.cu
-  src/models/qwen4exp/kernels/mid_chain_a3b.cu
   src/models/qwen4exp/kernels/qsa_mid.cu
-  src/models/qwen4exp/kernels/hc_fused.cu
-  src/models/qwen4exp/kernels/hc_fused_a3b.cu
-  src/models/qwen4exp/kernels/hc8_gr.cu
   src/models/qwen4exp/kernels/dmtp_ops.cu
 )
+if(BASALT_CUDA_CC STREQUAL "61")
+  target_sources(model_qwen4exp_kernels PRIVATE src/models/qwen4exp/kernels/portable_dispatch.cpp)
+else()
+  target_sources(model_qwen4exp_kernels PRIVATE
+    src/models/qwen4exp/kernels/mid_chain.cu
+    src/models/qwen4exp/kernels/mid_chain_a3b.cu
+    src/models/qwen4exp/kernels/hc_fused.cu
+    src/models/qwen4exp/kernels/hc_fused_a3b.cu
+    src/models/qwen4exp/kernels/hc8_gr.cu)
+endif()
 # the v3 prompt attention builds in its own small static library for the arch-specific target, so its NVFP4 codes
 # convert with cvt.rn.f16x2.e2m1x2 (the pattern of the kernels_tile arch-specific target); model_qwen4exp_kernels
 # links it PUBLIC, so qsa_prompt_attn_parity and the engine still find it. It links kernels and kernels_cpu;
