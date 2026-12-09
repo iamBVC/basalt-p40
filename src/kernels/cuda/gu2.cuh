@@ -500,7 +500,7 @@ void launch_dependent_smem(void (*kernel)(KArgs...), dim3 grid, size_t smem, cud
     cfg.dynamicSmemBytes = smem;
     cfg.stream = s;
     cfg.attrs = at;
-    cfg.numAttrs = 1;
+    cfg.numAttrs = basalt::core::kCudaCC >= 90 ? 1 : 0;
     (void) cudaLaunchKernelEx(&cfg, kernel, args...);   // an error stays for the caller's check
 }
 

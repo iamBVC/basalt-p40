@@ -22,8 +22,11 @@
 // SOFTWARE.
 #include "basalt/models/qwen4exp/kernels/native_moe.hpp"
 #include "basalt/models/qwen4exp/kernels/dec_moe.hpp"
+#include "basalt/core/cuda_cc.hpp"
+#include "basalt/kernels/dp4a.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/core/diag.hpp"
+#include <cuda/atomic>
 #include <cuda_runtime.h>
 #include <cstddef>
 #include <cstdint>
@@ -101,8 +104,8 @@ __global__ void dm_combine_kernel(const float* __restrict__ parts, const float* 
     __shared__ int s_kind[16];
     const int64_t tk = blockIdx.y;
     if (threadIdx.x == 0 && peer_done != nullptr) {
-        if (plan->counts[2] > 0) while (*peer_done < ring) __nanosleep(100);
-        if (plan->counts[3] > 0) while (*host_flag < ring) __nanosleep(100);
+        if (plan->counts[2] > 0) while (*peer_done < ring) spin_pause();
+        if (plan->counts[3] > 0) while (*host_flag < ring) spin_pause();
         __threadfence_system();
     }
     if (threadIdx.x < k) s_kind[threadIdx.x] = plan->kind[tk * k + threadIdx.x];
@@ -124,12 +127,20 @@ __global__ void dm_combine_kernel(const float* __restrict__ parts, const float* 
     output[tk * n_embd + col] = sum;
 }
 __device__ __forceinline__ unsigned ld_acquire_gpu(const unsigned* p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
     unsigned v;
     asm volatile("ld.acquire.gpu.global.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
     return v;
+#else
+    return cuda::atomic_ref<unsigned, cuda::thread_scope_device>(*const_cast<unsigned*>(p)).load(cuda::memory_order_acquire);
+#endif
 }
 __device__ __forceinline__ void st_release_gpu(unsigned* p, unsigned v) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
     asm volatile("st.release.gpu.global.u32 [%0], %1;" ::"l"(p), "r"(v) : "memory");
+#else
+    cuda::atomic_ref<unsigned, cuda::thread_scope_device>(*p).store(v, cuda::memory_order_release);
+#endif
 }
 // DEC_GLUE & 4: the same sums, four columns a thread with every row loaded before the first add; DEP: a
 // programmatic dependent of dec_moe_wait - CUDA0's rows, the weights and the shared row (all final once the wait
@@ -196,13 +207,13 @@ __global__ void dm_combine4_kernel(const float* __restrict__ parts, const float*
         if (blockIdx.x == 0 && blockIdx.y == 0 && threadIdx.x == 0) {
             if (cpu) {
                 st_release_gpu(cpu_seen, ring | 0x80000000u);   // waiting for the pool
-                while (*cpu_done < ring) __nanosleep(64);
+                while (*cpu_done < ring) spin_pause(64);
                 __threadfence_system();
             }
             st_release_gpu(cpu_seen, pmark ? ring | 0x40000000u : ring);   // (pmark: waiting for the peers' rows)
         }
         if (cpu)
-            while (ld_acquire_gpu(cpu_seen) != ring) __nanosleep(32);
+            while (ld_acquire_gpu(cpu_seen) != ring) spin_pause(32);
     }
     // every other mapped row's load is issued before the first one is used
 #pragma unroll
@@ -275,7 +286,8 @@ void dec_moe_combine(const float* parts, const float* peer_rows_m, const float* 
         cfg.blockDim = dim3(128);
         cfg.stream = static_cast<cudaStream_t>(stream);
         cfg.attrs = at;
-        cfg.numAttrs = dep ? 1 : 0;
+        // A regular same-stream launch provides the required ordering without PDL.
+        cfg.numAttrs = dep && core::kCudaCC >= 90 ? 1 : 0;
         const int ki = int(k);
         const volatile uint32_t* none = nullptr;
         unsigned* nseen = nullptr;

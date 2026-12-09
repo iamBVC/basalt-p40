@@ -1,4 +1,5 @@
 #include "basalt/kernels/moe_ffn.hpp"
+#include "basalt/core/cuda_cc.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "common.hpp"
 #include "expert_plan.hpp"
@@ -30,7 +31,7 @@
 namespace basalt::core {
 
 int Verifier::tile_type(int64_t l) const {
-    if (g_ == nullptr || g_->dense() || l < 0) return 0;
+    if (kCudaCC < 120 || g_ == nullptr || g_->dense() || l < 0) return 0;
     const auto& lay = basalt::kernels::cpu::expert_layout();
     if (!lay.native || (size_t) l >= lay.fmt.size() || lay.has_per_expert(l)) return 0;
     const auto& f = lay.fmt[(size_t) l];
@@ -68,7 +69,8 @@ bool Verifier::dm_init(std::string& err) {
     // keeps the host-planned doorbell graph for those windows (beside a peer the tail brings the head and mixer splits
     // with it), and a forced zero-doorbell graph never leaves.
     const bool leaves = !peers && !split && !ar_forced_;
-    if (!lay.native) why = "the experts are not a native pack";
+    if (kCudaCC < 90) why = "the device-planned tail requires compute capability 9.0 or newer";
+    else if (!lay.native) why = "the experts are not a native pack";
     else if (all_resident_ && !leaves) { why = "every expert is resident"; fine = true; }
     else if (hits_.h_res == nullptr) why = "no host residency table";
     else if ((int64_t) std::min(max_t_, rows) * ss_->k > kDmCap) why = "the window is too large";   // (a batch window of more rows than a segment runs the host-planned tail)

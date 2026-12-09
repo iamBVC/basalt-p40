@@ -157,7 +157,7 @@ __global__ void __launch_bounds__(32) sort_scatter_kernel(const int32_t* __restr
     for (int i0 = lo; i0 < hi; i0 += 32) {
         const int i = i0 + lane;
         const int e = i < hi ? ids[i] : -1;
-        const unsigned same = __match_any_sync(0xffffffffu, e);
+        const unsigned same = expert_match(e);
         const int rank = __popc(same & ((1u << lane) - 1u));
         if (e >= 0) {
             const int at = next[e] + rank;

@@ -6,9 +6,27 @@
 
 namespace basalt::kernels {
 
+/// Match equal keys across a full, converged warp.
+__device__ __forceinline__ unsigned expert_match(int key) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    return __match_any_sync(0xffffffffu, key);
+#else
+    const unsigned lane_bit = 1u << (threadIdx.x & 31);
+    unsigned remaining = 0xffffffffu;
+    unsigned result = 0;
+    while (remaining != 0) {
+        const int leader_key = __shfl_sync(0xffffffffu, key, __ffs(remaining) - 1);
+        const unsigned peers = __ballot_sync(0xffffffffu, key == leader_key);
+        if (peers & lane_bit) result = peers;
+        remaining &= ~peers;
+    }
+    return result;
+#endif
+}
+
 /// The entries of the pairs sid[0..n) whose expert has a blob: pair i takes first[x] plus the pairs before it on the same
 /// expert x (dst = i, tok = i / k). NT pairs at a time (NT the block's threads): a warp finds its pairs on one expert with
-/// __match_any_sync and adds the counts of the warps before it (wcnt [NT / 32][n_expert], zero on entry and on return);
+/// expert_match and adds the counts of the warps before it (wcnt [NT / 32][n_expert], zero on entry and on return);
 /// first[] advances past each chunk.
 template <int NT>
 __device__ __forceinline__ void plan_entries(const int32_t* sid, int n, int k, int n_expert, const unsigned long long* blob,
@@ -18,7 +36,7 @@ __device__ __forceinline__ void plan_entries(const int32_t* sid, int n, int k, i
         const int i = base + tid;
         int x = i < n ? sid[i] : -1;
         if (x >= 0 && !blob[x]) x = -1;
-        const unsigned m = __match_any_sync(0xffffffffu, x);
+        const unsigned m = expert_match(x);
         const int lower = __popc(m & ((1u << lane) - 1u));
         if (x >= 0 && lower == 0) wcnt[w * n_expert + x] = __popc(m);
         __syncthreads();

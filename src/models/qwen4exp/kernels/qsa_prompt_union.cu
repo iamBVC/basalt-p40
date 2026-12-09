@@ -8,7 +8,9 @@
 // (QK = K * Q^T, PV = V^T * P). The union is built in ascending block order with a bitmap (deterministic) in place of
 // NInfer's hash table. A tile whose union passes the cap (ULIMIT blocks, or less) takes NInfer's split-D kernel instead,
 // per query.
+#include "basalt/core/cuda_cc.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_prompt_attn.hpp"
+#if BASALT_CUDA_CC >= 80
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
 #include "basalt/log.hpp"
 #include "basalt/prefill/i8_rows.cuh"
@@ -1000,3 +1002,24 @@ bool qsa_prompt_attn_union_bf16(const uint16_t* q, const QsaAttnPools& pools, co
 }
 
 }  // namespace basalt::kernels
+#else
+namespace basalt::kernels {
+
+void qsa_prompt_union_warm() {}
+
+uint64_t qsa_prompt_union_scratch_bytes(int64_t) { return 0; }
+
+bool qsa_prompt_attn_union(const float*, const QsaAttnPools&, const int32_t*, const int32_t*, int64_t,
+                           const QsaShapes&, float*, const float*, uint16_t*, int64_t n_q,
+                           void*, uint64_t, void*, int8_t*, float*) {
+    return n_q <= 0;
+}
+
+bool qsa_prompt_attn_union_bf16(const uint16_t*, const QsaAttnPools&, const int32_t*, const int32_t*, int64_t,
+                                const QsaShapes&, const uint16_t*, uint16_t*, int64_t n_q,
+                                void*, uint64_t, void*, int8_t*, float*) {
+    return n_q <= 0;
+}
+
+}  // namespace basalt::kernels
+#endif

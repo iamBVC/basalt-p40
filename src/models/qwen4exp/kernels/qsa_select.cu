@@ -170,15 +170,24 @@ constexpr int TC_QS = IDX_HEADS * IDX_DIM + 4;   // query row stride in floats
 constexpr int TC_KS = IDX_DIM + 4;               // key row stride
 
 __device__ __forceinline__ uint32_t tf32_hi(float x) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     uint32_t r;
     asm("cvt.rna.tf32.f32 %0, %1;" : "=r"(r) : "f"(x));
     return r;
+#else
+    __trap();   // the host dispatches the warp scorer on this target
+    return 0;
+#endif
 }
 __device__ __forceinline__ void mma_tf32(float* c, const uint32_t* a, const uint32_t* b) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
                  "{%0,%1,%2,%3};\n"
                  : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
+#else
+    __trap();
+#endif
 }
 
 __global__ void __launch_bounds__(128) block_scores_tc_kernel(const float* __restrict__ pooled, int64_t ps,
@@ -308,15 +317,24 @@ constexpr int BF_KS = IDX_DIM + 8;           // key row stride in BF16 values (c
 constexpr int BF_SMEM = 2 * BF_NB * BF_KS * (int) sizeof(uint16_t);
 
 __device__ __forceinline__ uint32_t bf2(float lo, float hi) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     uint32_t r;
     asm("cvt.rn.bf16x2.f32 %0, %1, %2;" : "=r"(r) : "f"(hi), "f"(lo));
     return r;
+#else
+    __trap();
+    return 0;
+#endif
 }
 __device__ __forceinline__ void mma_bf16(float* c, const uint32_t* a, uint32_t b0, uint32_t b1) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
                  "{%0,%1,%2,%3};\n"
                  : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+#else
+    __trap();
+#endif
 }
 
 __global__ void __launch_bounds__(256, 2) block_scores_bf16_kernel(const float* __restrict__ pooled, int64_t ps,
@@ -1226,6 +1244,12 @@ bool tc_device_ok() {
     if (!attr[dev].load(std::memory_order_acquire)) {
         std::lock_guard<std::mutex> lk(opt_in_mutex());
         if (!attr[dev].load(std::memory_order_relaxed)) {
+            cudaFuncAttributes fa{};
+            if (cudaFuncGetAttributes(&fa, block_scores_tc_kernel) != cudaSuccess) {
+                cudaGetLastError();
+                return false;
+            }
+            if (fa.ptxVersion < 80 || fa.binaryVersion < 80) return false;
             const int bytes = (TC_QT * TC_QS + TC_NB * TC_KS) * (int) sizeof(float);
             if (cudaFuncSetAttribute(block_scores_tc_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes) !=
                 cudaSuccess) {
@@ -1556,6 +1580,7 @@ __global__ void __launch_bounds__(128) tp_score1_kernel(const float* __restrict_
 // n_bid w_tail.  Every thread of the CTA calls it; it ends synchronized.
 __device__ uint32_t tp_select(const uint32_t* __restrict__ key, const int32_t* __restrict__ blk, int n, int width,
                               bool unit, int64_t n_bid, int w_tail, int* hist, int* s_misc) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
     uint32_t prefix = 0;
     int above = 0;
@@ -1607,6 +1632,10 @@ __device__ uint32_t tp_select(const uint32_t* __restrict__ key, const int32_t* _
         __syncthreads();
     }
     return prefix;
+#else
+    __trap();   // the two-pass scorer requires TF32 MMA
+    return 0;
+#endif
 }
 
 // Per query `qi`: the blocks to score again.  1. the coefficients P, Q (qsa_two_pass.hpp) from the query's head norms;

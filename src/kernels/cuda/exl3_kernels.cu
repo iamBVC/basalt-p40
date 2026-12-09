@@ -4,6 +4,7 @@
 // bd1f519172406a9560bd5c90e61000691bb69a07; MIT, Copyright (c) 2025 Turboderp, see THIRD_PARTY_LICENSES).  The
 // kernels are Basalt's own.
 #include "basalt/kernels/exl3_kernels.hpp"
+#include "basalt/core/cuda_cc.hpp"
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/log.hpp"
@@ -424,9 +425,13 @@ struct RowsArgs {
 
 // d += A B on the tensor cores: A 16 x 16 fp16 (four registers of the A fragment), B 16 x 8 fp16, d 16 x 8 fp32.
 __device__ __forceinline__ void mma16816(float (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
                  : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+#else
+    __trap();   // the EXL3 launchers reject builds without this MMA
+#endif
 }
 
 // One tile's A fragment from lane l's eight states.  mul1: lane l's eight steps are outputs l / 4 (steps 0..3) and
@@ -1063,6 +1068,10 @@ size_t al256(size_t n) { return (n + 255) & ~(size_t) 255; }
 // Matrices of one type in the original basis: matrix m's row r is dst row (r * row_mul + row_add), n_in values, laid
 // out as one flat list of (input block, output block) tiles.
 void dequant_matrices(int type, DqArgs& a, int nm, cudaStream_t s) {
+    if constexpr (core::kCudaCC < 80) {
+        basalt::log::error("basalt", "exl3 dequantizer needs compute capability 8.0 or newer");
+        std::exit(1);
+    }
     int base = 0;
     for (int i = 0; i < nm; ++i) {
         DqMat& M = a.m[i];
@@ -1103,6 +1112,7 @@ void dequant_matrices(int type, DqArgs& a, int nm, cudaStream_t s) {
 }  // namespace
 
 bool exl3_expert_supported(int gu_type, int d_type, int64_t n_embd, int64_t n_ff) noexcept {
+    if constexpr (core::kCudaCC < 80) return false;
     // the dequantizer's grid y is n_out / 128
     const bool pair = cpu::stq_pair_supported(gu_type) && cpu::stq_pair_supported(d_type);
     return (pair || (cpu::exl3_supported(gu_type) && cpu::exl3_supported(d_type))) && n_embd > 0 && n_ff > 0 &&
@@ -1151,6 +1161,10 @@ void exl3_expert_grouped(const NativeExpertLayout& L, const unsigned long long* 
                          int64_t cap_entries, const float* x, void* scratch, float* out, void* stream,
                          int64_t grid_groups, float swiglu_limit) {
     if (cap_groups <= 0 || cap_entries <= 0) return;
+    if constexpr (core::kCudaCC < 80) {
+        basalt::log::error("basalt", "exl3_expert_grouped needs compute capability 8.0 or newer");
+        std::exit(1);
+    }
     if (!exl3_expert_supported(L.gu_type, L.d_type, L.n_embd, L.n_ff)) {
         basalt::log::error("basalt", "exl3_expert_grouped: types %d / %d at %lld x %lld", L.gu_type, L.d_type,
                            (long long) L.n_embd, (long long) L.n_ff);
@@ -1208,6 +1222,10 @@ void exl3_expert_grouped_v8(int64_t n_embd, int64_t n_ff, const unsigned long lo
                             int64_t cap_entries, const float* x, void* scratch, float* out, void* stream,
                             float swiglu_limit) {
     if (cap_entries <= 0 || n_gu_buckets <= 0 || n_d_buckets <= 0) return;
+    if constexpr (core::kCudaCC < 80) {
+        basalt::log::error("basalt", "exl3_expert_grouped_v8 needs compute capability 8.0 or newer");
+        std::exit(1);
+    }
     if (n_embd <= 0 || n_ff <= 0 || n_embd % kHad != 0 || n_ff % kHad != 0 || cap_entries > 65535) {
         basalt::log::error("basalt", "exl3_expert_grouped_v8: bad geometry %lld x %lld, entries %lld",
                            (long long) n_embd, (long long) n_ff, (long long) cap_entries);

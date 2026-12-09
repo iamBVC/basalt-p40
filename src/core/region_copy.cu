@@ -1,12 +1,13 @@
 // src/core/region_copy.cu - see include/basalt/core/region_copy.hpp.
 #include "basalt/core/region_copy.hpp"
+#include "basalt/core/cuda_cc.hpp"
 
 #include <algorithm>
 
 namespace basalt::core {
 namespace {
 
-constexpr int kLaunchRegions = 256;   // regions one launch takes (its arguments by value)
+constexpr int kLaunchRegions = kCudaCC < 70 ? 128 : 256;
 constexpr int kThreads = 256;
 constexpr int kBlocksPerRegion = 32;
 
@@ -16,6 +17,9 @@ struct Batch {
     uint64_t at[kLaunchRegions] = {};      // each region's offset in the packed buffer
     uint64_t bytes[kLaunchRegions] = {};
 };
+
+// Before Volta, kernel arguments must fit in 4 KiB.
+static_assert(kCudaCC >= 70 || sizeof(Batch) + sizeof(uint8_t*) <= 4096);
 
 // Block (x, region): the region's bytes in 16-byte words when the region, its packed place and its size allow, else
 // bytes; blocks x stride over the region.

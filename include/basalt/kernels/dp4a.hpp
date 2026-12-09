@@ -7,6 +7,10 @@
 
 /// Yield the thread while a doorbell flag is being polled.  The length of the pause is a backoff hint, not a
 /// contract.
-__device__ __forceinline__ void spin_pause() {
-    __nanosleep(100);
+__device__ __forceinline__ void spin_pause(unsigned nanoseconds = 100) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    __nanosleep(nanoseconds);
+#else
+    (void) nanoseconds;
+#endif
 }

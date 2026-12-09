@@ -1,6 +1,7 @@
 // src/models/qwen4exp/kernels/qsa_prompt_attn.cu - see include/basalt/models/qwen4exp/kernels/qsa_prompt_attn.hpp.
-#include <cstdlib>
+#include "basalt/core/cuda_cc.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_prompt_attn.hpp"
+#if BASALT_CUDA_CC >= 80
 #include "basalt/models/qwen4exp/kernels/kv_q8.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_q4.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_k8v5.hpp"
@@ -64,3 +65,18 @@ bool qsa_prompt_attn_gated(const float* q, const QsaAttnPools& pools, const int3
 }
 
 }  // namespace basalt::kernels
+#else
+namespace basalt::kernels {
+
+bool qsa_prompt_attn_batch(const float*, const QsaAttnPools&, const int32_t*, const int32_t*, int64_t,
+                           const QsaShapes&, float*, int64_t n_q, void*) {
+    return n_q <= 0;
+}
+
+bool qsa_prompt_attn_gated(const float*, const QsaAttnPools&, const int32_t*, const int32_t*, int64_t,
+                           const QsaShapes&, const float*, uint16_t*, int64_t n_q, void*) {
+    return n_q <= 0;
+}
+
+}  // namespace basalt::kernels
+#endif

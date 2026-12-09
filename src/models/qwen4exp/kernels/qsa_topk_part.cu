@@ -32,6 +32,29 @@ constexpr int FAN = 16;            // candidate lists a merge reads
 
 using Scan = cub::BlockScan<int, PT>;
 
+// All 32 lanes participate in these reductions.
+__device__ __forceinline__ unsigned warp_or(unsigned value) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    return __reduce_or_sync(0xffffffffu, value);
+#else
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1)
+        value |= __shfl_xor_sync(0xffffffffu, value, offset);
+    return value;
+#endif
+}
+
+__device__ __forceinline__ unsigned warp_max(unsigned value) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    return __reduce_max_sync(0xffffffffu, value);
+#else
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1)
+        value = max(value, __shfl_xor_sync(0xffffffffu, value, offset));
+    return value;
+#endif
+}
+
 __device__ __forceinline__ uint32_t order_bits(float s) {
     const float v = s + 0.0f;
     if (!(v == v)) return 0u;
@@ -94,8 +117,8 @@ __device__ void select_topk(uint64_t (&keys)[Items], int count, int K, Storage& 
 #pragma unroll
     for (int j = 0; j < Items; ++j)
         if (keys[j]) difference |= keys[j] ^ anchor;
-    const unsigned low = __reduce_or_sync(0xffffffffu, (unsigned) difference);
-    const unsigned high = __reduce_or_sync(0xffffffffu, (unsigned) (difference >> 32));
+    const unsigned low = warp_or((unsigned) difference);
+    const unsigned high = warp_or((unsigned) (difference >> 32));
     __syncthreads();
     if (tid % 32 == 0) {
         s.temp.differences[tid / 32] = low;
@@ -103,8 +126,8 @@ __device__ void select_topk(uint64_t (&keys)[Items], int count, int K, Storage& 
     }
     __syncthreads();
     if (tid < 32) {
-        const unsigned lo = __reduce_or_sync(0xffffffffu, tid < 8 ? s.temp.differences[tid] : 0u);
-        const unsigned hi = __reduce_or_sync(0xffffffffu, tid < 8 ? s.temp.differences[8 + tid] : 0u);
+        const unsigned lo = warp_or(tid < 8 ? s.temp.differences[tid] : 0u);
+        const unsigned hi = warp_or(tid < 8 ? s.temp.differences[8 + tid] : 0u);
         if (tid == 0) {
             s.shift = ((hi ? 63 - __clz(hi) : 31 - __clz(lo)) / Bits) * Bits;
             s.mask = s.shift >= 64 - Bits ? 0 : (~uint64_t(0) << (s.shift + Bits));
@@ -168,11 +191,11 @@ __device__ void select_topk_fast(uint64_t (&keys)[Items], int count, int K, Stor
     unsigned highest = 0;
 #pragma unroll
     for (int j = 0; j < Items; ++j) highest = max(highest, (unsigned) (keys[j] >> 32));
-    highest = __reduce_max_sync(~0u, highest);
+    highest = warp_max(highest);
     if (lane == 0) s.temp.differences[tid / 32] = highest;
     __syncthreads();
     if (tid < 32) {
-        highest = __reduce_max_sync(~0u, tid < 8 ? s.temp.differences[tid] : 0u);
+        highest = warp_max(tid < 8 ? s.temp.differences[tid] : 0u);
         if (tid == 0) s.anchor = highest > (4u << 23) ? highest - (4u << 23) : 0u;
     }
     __syncthreads();
